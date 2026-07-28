@@ -14,12 +14,17 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
-import { writeFactsToFence, lookupSourceLocalPath } from '../src/core/facts/fence-write.ts';
+import {
+  writeFactsToFence,
+  lookupSourceLocalPath,
+  resolveFactsFenceFileTarget,
+} from '../src/core/facts/fence-write.ts';
 import type { FenceInputFact } from '../src/core/facts/fence-write.ts';
 
 let engine: PGLiteEngine;
@@ -289,6 +294,75 @@ describe('lookupSourceLocalPath', () => {
     await (engine as any).db.query(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
     const got = await lookupSourceLocalPath(engine, 'default');
     expect(got).toBeNull();
+  });
+});
+
+describe('source-anchored fence hardening', () => {
+  test('rejects a canonical file that changed after extraction began', async () => {
+    const filePath = join(brainDir, 'notes/revision-race.md');
+    mkdirSync(join(brainDir, 'notes'), { recursive: true });
+    const revisionA = '# Revision A\n';
+    const revisionB = '# Revision B\n';
+    writeFileSync(filePath, revisionB, 'utf-8');
+
+    const result = await writeFactsToFence(
+      engine,
+      {
+        sourceId: 'default',
+        localPath: brainDir,
+        slug: 'notes/revision-race',
+        requireExisting: true,
+        expectedFileSha256: createHash('sha256').update(revisionA).digest('hex'),
+      },
+      [baseInput()],
+    );
+
+    expect(result.staleAtCommit).toBe(true);
+    expect(result.inserted).toBe(0);
+    expect(readFileSync(filePath, 'utf-8')).toBe(revisionB);
+    const rows = await engine.executeRaw<{ n: number }>(
+      `SELECT count(*)::int AS n FROM facts WHERE source_markdown_slug = 'notes/revision-race'`,
+    );
+    expect(rows[0]?.n).toBe(0);
+  });
+
+  test('writes a non-default source directly inside its own local_path', async () => {
+    const sourceRoot = mkdtempSync(join(tmpdir(), 'fence-source-root-'));
+    try {
+      await engine.executeRaw(
+        `INSERT INTO sources (id, name, local_path)
+         VALUES ('pilot-source', 'Pilot Source', $1)
+         ON CONFLICT (id) DO UPDATE SET local_path = EXCLUDED.local_path`,
+        [sourceRoot],
+      );
+      const filePath = join(sourceRoot, 'notes/source-owned.md');
+      mkdirSync(join(sourceRoot, 'notes'), { recursive: true });
+      writeFileSync(filePath, '# Source Owned\n', 'utf-8');
+
+      const result = await writeFactsToFence(
+        engine,
+        {
+          sourceId: 'pilot-source',
+          localPath: sourceRoot,
+          slug: 'notes/source-owned',
+          requireExisting: true,
+        },
+        [baseInput()],
+      );
+
+      expect(result.inserted).toBe(1);
+      expect(readFileSync(filePath, 'utf-8')).toContain('Founded Acme in 2017');
+      expect(existsSync(join(sourceRoot, '.sources/pilot-source/notes/source-owned.md'))).toBe(false);
+    } finally {
+      await engine.executeRaw(`DELETE FROM sources WHERE id = 'pilot-source'`);
+      rmSync(sourceRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('rejects traversal and malformed source identifiers before filesystem access', () => {
+    expect(() => resolveFactsFenceFileTarget(brainDir, '../escape', 'default')).toThrow();
+    expect(() => resolveFactsFenceFileTarget(brainDir, 'safe/page', '../bad')).toThrow();
+    expect(() => resolveFactsFenceFileTarget(brainDir, 'safe/%2e%2e/page', 'default')).toThrow();
   });
 });
 

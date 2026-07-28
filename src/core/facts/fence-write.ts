@@ -33,13 +33,16 @@
  * sees the constraint.
  */
 
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type { BrainEngine, NewFact, FactVisibility } from '../engine.ts';
-import { resolvePageFilePath } from '../markdown.ts';
 import { withPageLock } from '../page-lock.ts';
 import { gbrainPath } from '../config.ts';
+import { isWriteTargetContained } from '../path-confine.ts';
+import { assertValidSourceId } from '../source-id.ts';
+import { validateSlug } from '../utils.ts';
 import { upsertFactRow, parseFactsFence } from '../facts-fence.ts';
 import { extractFactsFromFenceText } from './extract-from-fence.ts';
 import { logStubGuardEvent } from './stub-guard-audit.ts';
@@ -52,6 +55,10 @@ export interface FenceTarget {
   localPath: string | null;
   /** Entity slug — also becomes source_markdown_slug + the file basename. */
   slug: string;
+  /** Page-triggered absorption must never fabricate a missing source file. */
+  requireExisting?: boolean;
+  /** Exact canonical Markdown byte hash captured before extraction. */
+  expectedFileSha256?: string;
 }
 
 /** Input fact prepared by runPipelineWithBody (post-dedup). */
@@ -88,6 +95,28 @@ export interface FenceWriteResult {
    * fell through resolution and produced a top-level `jared.md` stub.
    */
   stubGuardBlocked?: true;
+  /** True when a source-anchored target was unexpectedly absent. */
+  sourceMissing?: true;
+  /** True when the canonical source changed after extraction began. */
+  staleAtCommit?: true;
+}
+
+/** Resolve and confine a fence target inside this source's own local_path. */
+export function resolveFactsFenceFileTarget(
+  localPath: string,
+  slug: string,
+  sourceId: string,
+): { filePath: string; writeRoot: string; slug: string } {
+  assertValidSourceId(sourceId);
+  const normalizedSlug = validateSlug(slug);
+  // sources.local_path is the source's own checkout, so every source writes
+  // directly at that root. The `.sources/<id>` layout is only for sources
+  // that fall back to a shared sync.repo_path (write-through.ts).
+  const filePath = join(localPath, `${normalizedSlug}.md`);
+  if (!isWriteTargetContained(filePath, localPath)) {
+    throw new Error(`Facts fence target escapes source root: ${normalizedSlug}`);
+  }
+  return { filePath, writeRoot: localPath, slug: normalizedSlug };
 }
 
 const FAILURE_LOG_PATH = (): string => gbrainPath('facts.write_failures.jsonl');
@@ -167,12 +196,11 @@ export async function writeFactsToFence(
     return { inserted: 0, ids: [] };
   }
 
-  // Local patch 2026-06-11: route through resolvePageFilePath so non-default
-  // sources fence into `<local_path>/.sources/<id>/<slug>.md` — the same path
-  // the put_page write-through and dream-cycle reverse-render compute. The
-  // bare join wrote main-source fences to the repo ROOT (the default source's
-  // tree), polluting ~/brain with stray root-level fence files.
-  const filePath = resolvePageFilePath(target.localPath, target.slug, target.sourceId);
+  const { filePath } = resolveFactsFenceFileTarget(
+    target.localPath,
+    target.slug,
+    target.sourceId,
+  );
   const tmpPath = `${filePath}.tmp`;
 
   return withPageLock(
@@ -182,7 +210,17 @@ export async function writeFactsToFence(
       let body: string;
       if (existsSync(filePath)) {
         body = readFileSync(filePath, 'utf-8');
+        if (target.expectedFileSha256) {
+          const currentHash = createHash('sha256').update(body).digest('hex');
+          if (currentHash !== target.expectedFileSha256) {
+            recordWriteFailure(target.slug, target.sourceId, ['stale_at_commit'], filePath);
+            return { inserted: 0, ids: [], staleAtCommit: true };
+          }
+        }
       } else {
+        if (target.requireExisting) {
+          return { inserted: 0, ids: [], sourceMissing: true };
+        }
         // Stub-creation guard. Phantom entity pages at the brain root were
         // being spawned when resolveEntitySlug fell through to a bare
         // slugify because pg_trgm scored too low on short bare names. The

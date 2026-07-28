@@ -19,6 +19,9 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runFactsBackstop, runFactsPipeline } from '../src/core/facts/backstop.ts';
 import {
@@ -187,6 +190,10 @@ describe('queue-mode → drains successfully on happy path', () => {
     chatStub([{ fact: 'queue-drain-test', kind: 'fact', notability: 'medium', entity: null }]);
 
     const slug = 'meetings/queue-drain-' + Math.random().toString(36).slice(2, 8);
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-queue-drain-'));
+    mkdirSync(join(root, 'meetings'), { recursive: true });
+    writeFileSync(join(root, `${slug}.md`), LONG_BODY);
+    await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
     const r = await runFactsBackstop(
       {
         slug,
@@ -196,7 +203,7 @@ describe('queue-mode → drains successfully on happy path', () => {
       },
       {
         engine,
-        sourceId: 'queue-drain-source',
+        sourceId: 'default',
         sessionId: 'queue-drain-session',
         source: 'sync:import',
         mode: 'queue',
@@ -216,6 +223,8 @@ describe('queue-mode → drains successfully on happy path', () => {
     const counters = queue.getCounters();
     expect(counters.completed).toBeGreaterThanOrEqual(1);
     expect(counters.failed).toBe(0);
+    await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+    rmSync(root, { recursive: true, force: true });
   });
 
   test('extract.ts absorbs gateway errors silently — net effect is empty extraction', async () => {

@@ -10,6 +10,9 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runFactsBackstop } from '../src/core/facts/backstop.ts';
 import type { FactsBackstopCtx } from '../src/core/facts/backstop.ts';
@@ -19,23 +22,36 @@ import {
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
 import { __resetFactsQueueForTests } from '../src/core/facts/queue.ts';
+import {
+  __resetShortLivedCliForTests,
+  markShortLivedCliProcess,
+} from '../src/core/facts/cli-process-mode.ts';
 
 let engine: PGLiteEngine;
+let testBrainDir: string;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  testBrainDir = mkdtempSync(join(tmpdir(), 'facts-backstop-suite-'));
+  await engine.executeRaw(
+    `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+    [testBrainDir],
+  );
 });
 
 afterAll(async () => {
+  await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
   await engine.disconnect();
+  rmSync(testBrainDir, { recursive: true, force: true });
 });
 
 afterEach(() => {
   __setChatTransportForTests(null);
   resetGateway();
   __resetFactsQueueForTests();
+  __resetShortLivedCliForTests();
 });
 
 const LONG_BODY = 'this is a real meeting note longer than 80 chars '.repeat(3);
@@ -69,12 +85,17 @@ function makeCtx(overrides: Partial<FactsBackstopCtx> = {}): FactsBackstopCtx {
   };
 }
 
-const meetingPage = (slug = 'meetings/test-' + Math.random().toString(36).slice(2, 9)) => ({
-  slug,
-  type: 'meeting' as const,
-  compiled_truth: LONG_BODY,
-  frontmatter: {} as Record<string, unknown>,
-});
+const meetingPage = (slug = 'meetings/test-' + Math.random().toString(36).slice(2, 9)) => {
+  const filePath = join(testBrainDir, `${slug}.md`);
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `# Test meeting\n\n${LONG_BODY}\n`, 'utf-8');
+  return {
+    slug,
+    type: 'meeting' as const,
+    compiled_truth: LONG_BODY,
+    frontmatter: {},
+  };
+};
 
 describe('runFactsBackstop — eligibility + kill-switch gates', () => {
   test('skips with extraction_disabled when kill-switch off', async () => {
@@ -180,6 +201,7 @@ describe('runFactsBackstop — mode: inline', () => {
 
 describe('runFactsBackstop — mode: queue', () => {
   test('default mode is queue; returns enqueued: true', async () => {
+    markShortLivedCliProcess();
     chatStub([{ fact: 'queue-default-1', kind: 'event', notability: 'high', entity: 'people/queue-test' }]);
     const r = await runFactsBackstop(meetingPage(), makeCtx());  // no mode → default 'queue'
     expect(r.mode).toBe('queue');
@@ -187,9 +209,26 @@ describe('runFactsBackstop — mode: queue', () => {
       expect(r.enqueued).toBe(true);
       expect(r.queueDepth).toBeGreaterThanOrEqual(0);
     }
+    const jobs = await engine.executeRaw<{
+      data: Record<string, unknown>;
+      idempotency_key: string | null;
+    }>(
+      `SELECT data, idempotency_key
+         FROM minion_jobs
+        WHERE name = 'facts-absorb-v2'
+        ORDER BY id DESC
+        LIMIT 1`,
+      [],
+    );
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.data.provenanceVersion).toBe(2);
+    expect(jobs[0]!.data.compiledTruthSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(jobs[0]!.data.canonicalFileSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(jobs[0]?.idempotency_key).toStartWith('facts-absorb:v2:');
   });
 
   test('explicit mode=queue returns immediately with enqueued: true', async () => {
+    markShortLivedCliProcess();
     chatStub([{ fact: 'queue-explicit', kind: 'event', notability: 'high', entity: 'people/queue-explicit' }]);
     const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'queue' }));
     expect(r.mode).toBe('queue');
@@ -239,65 +278,142 @@ describe('runFactsBackstop — dedup fast-path', () => {
   });
 });
 
-describe('runFactsBackstop — stub guard routing (v0.34.5)', () => {
-  test('bare-name entity routes to legacy DB-only path (no phantom page)', async () => {
-    // Set up: configure default source with a real local_path so the
-    // backstop reaches Phase 5 (fence write) instead of Phase 4 (legacy).
-    // This is the scenario where the stub guard actually fires.
-    const { mkdtempSync, rmSync, existsSync } = await import('node:fs');
+describe('runFactsBackstop — page-triggered provenance routing', () => {
+  test('anchors every extracted fact to the originating page and never mutates a model-selected neighbor', async () => {
+    const { mkdtempSync, rmSync, existsSync, mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
-    const { join } = await import('node:path');
+    const { join, dirname } = await import('node:path');
 
-    const brainDir = mkdtempSync(join(tmpdir(), 'backstop-stub-guard-'));
+    const brainDir = mkdtempSync(join(tmpdir(), 'backstop-source-anchor-'));
+    const sourceSlug = 'meetings/source-anchor';
+    const sourcePath = join(brainDir, `${sourceSlug}.md`);
+    const readmePath = join(brainDir, 'readme.md');
+    const sourceBody = '# Source Anchor\n\nCanonical source text.\n';
+    const readmeBody = '# README\n\nNeighbor sentinel.\n';
+
     try {
-      // Point the default source at the tempdir so localPath is non-null.
+      mkdirSync(dirname(sourcePath), { recursive: true });
+      writeFileSync(sourcePath, sourceBody, 'utf-8');
+      writeFileSync(readmePath, readmeBody, 'utf-8');
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (engine as any).db.query(
         `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
         [brainDir],
       );
+      await engine.putPage('readme', {
+        type: 'note', title: 'README', compiled_truth: readmeBody, timeline: '', frontmatter: {},
+      });
 
-      // Stub the chat to return a fact with a bare-name entity. The
-      // resolver will:
-      //   1. exact slug match → miss (no 'noresolvable' row)
-      //   2. fuzzy match → miss (no title contains noresolvable)
-      //   3. prefix expansion → miss (no people/noresolvable-* rows)
-      //   4. slugify fallback → 'noresolvable' (bare)
-      // The bare slug then trips the stub guard in writeFactsToFence,
-      // which returns stubGuardBlocked: true, and backstop routes the
-      // fact to engine.insertFact (DB-only).
       chatStub([
-        { fact: 'said hello at the meeting', kind: 'event', notability: 'high', entity: 'noresolvable' },
+        { fact: 'the brain is private', kind: 'fact', notability: 'high', entity: 'readme' },
+        { fact: 'credentials must never be committed', kind: 'fact', notability: 'high', entity: 'credentials' },
       ]);
 
-      const r = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+      const r = await runFactsBackstop(
+        { slug: sourceSlug, type: 'meeting', compiled_truth: LONG_BODY, frontmatter: {} },
+        makeCtx({ mode: 'inline' }),
+      );
 
       expect(r.mode).toBe('inline');
       if (r.mode === 'inline') {
-        // The fact MUST be persisted via the DB-only fallback, not dropped.
-        expect(r.inserted).toBe(1);
-        expect(r.fact_ids.length).toBe(1);
-
-        // No phantom file at the brain root (this is the whole point of the guard).
-        expect(existsSync(join(brainDir, 'noresolvable.md'))).toBe(false);
-
-        // The fact is in the DB with the bare entity_slug. Query directly to
-        // confirm — the routing is the contract under test.
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const rows = await (engine as any).db.query(
-          `SELECT entity_slug, fact, source_markdown_slug FROM facts WHERE id = $1`,
-          [r.fact_ids[0]],
-        );
-        expect(rows.rows[0].entity_slug).toBe('noresolvable');
-        expect(rows.rows[0].fact).toBe('said hello at the meeting');
-        // source_markdown_slug is the fence-tracking column; under DB-only
-        // fallback it stays null (no .md file backs the row).
-        expect(rows.rows[0].source_markdown_slug).toBeNull();
+        expect(r.inserted).toBe(2);
+        expect(r.fact_ids).toHaveLength(2);
       }
+      const updatedSource = readFileSync(sourcePath, 'utf-8');
+      expect(updatedSource).toContain('the brain is private');
+      expect(updatedSource).toContain('credentials must never be committed');
+      expect(readFileSync(readmePath, 'utf-8')).toBe(readmeBody);
+      expect(existsSync(join(brainDir, 'credentials.md'))).toBe(false);
+
+      const insertedRows = await engine.executeRaw<{
+        entity_slug: string | null;
+        source_markdown_slug: string | null;
+        fact: string;
+      }>(
+        `SELECT entity_slug, source_markdown_slug, fact
+           FROM facts
+          WHERE source_id = $1 AND source_markdown_slug = $2
+          ORDER BY id`,
+        ['default', sourceSlug],
+      );
+      expect(insertedRows).toHaveLength(2);
+      expect(insertedRows.every(row => row.source_markdown_slug === sourceSlug)).toBe(true);
+      expect(insertedRows.every(row => row.entity_slug === sourceSlug)).toBe(true);
     } finally {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (engine as any).db.query(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
       rmSync(brainDir, { recursive: true, force: true });
+    }
+  });
+
+  test('fails closed when the originating Markdown file is missing', async () => {
+    const { mkdtempSync, rmSync, existsSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const brainDir = mkdtempSync(join(tmpdir(), 'backstop-missing-source-'));
+    const sourceSlug = 'meetings/missing-source';
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (engine as any).db.query(
+        `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+        [brainDir],
+      );
+      chatStub([
+        { fact: 'must not fabricate a source file', kind: 'fact', notability: 'high', entity: 'readme' },
+      ]);
+
+      const r = await runFactsBackstop(
+        { slug: sourceSlug, type: 'meeting', compiled_truth: LONG_BODY, frontmatter: {} },
+        makeCtx({ mode: 'inline' }),
+      );
+
+      expect(r.mode).toBe('inline');
+      if (r.mode === 'inline') {
+        expect(r.inserted).toBe(0);
+        expect(r.fact_ids).toEqual([]);
+      }
+      expect(existsSync(join(brainDir, `${sourceSlug}.md`))).toBe(false);
+      const rows = await engine.executeRaw<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM facts WHERE source_id = $1 AND source_markdown_slug = $2`,
+        ['default', sourceSlug],
+      );
+      expect(Number(rows[0]?.n ?? 0)).toBe(0);
+    } finally {
+      await engine.executeRaw(
+        `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+        [testBrainDir],
+      );
+      rmSync(brainDir, { recursive: true, force: true });
+    }
+  });
+
+  test('fails closed instead of inserting DB-only facts when local_path is unavailable', async () => {
+    const sourceSlug = 'meetings/no-local-path';
+    await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+    try {
+      chatStub([
+        { fact: 'must retain Markdown provenance', kind: 'fact', notability: 'high', entity: 'readme' },
+      ]);
+      const r = await runFactsBackstop(
+        { slug: sourceSlug, type: 'meeting', compiled_truth: LONG_BODY, frontmatter: {} },
+        makeCtx({ mode: 'inline' }),
+      );
+      expect(r.mode).toBe('inline');
+      if (r.mode === 'inline') {
+        expect(r.inserted).toBe(0);
+        expect(r.fact_ids).toEqual([]);
+      }
+      const rows = await engine.executeRaw<{ n: number }>(
+        `SELECT COUNT(*)::int AS n FROM facts WHERE source_id = $1 AND entity_slug = $2`,
+        ['default', sourceSlug],
+      );
+      expect(Number(rows[0]?.n ?? 0)).toBe(0);
+    } finally {
+      await engine.executeRaw(
+        `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+        [testBrainDir],
+      );
     }
   });
 });

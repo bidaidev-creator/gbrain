@@ -70,7 +70,23 @@ export interface FactsBackstopCtx {
   visibility?: 'private' | 'world';
   /** Override the chat model (extract_facts forwards user's model param when set). */
   model?: string;
+  /** Internal immutable canonical Markdown revision for page-triggered jobs. */
+  sourceFileSha256?: string;
 }
+
+type ProvenanceSkip =
+  | 'source_local_path_missing'
+  | 'source_file_missing'
+  | 'stale_source_file_revision'
+  | 'stale_at_commit';
+
+type PipelineResult = {
+  inserted: number;
+  duplicate: number;
+  superseded: number;
+  fact_ids: number[];
+  skipped?: ProvenanceSkip;
+};
 
 /** Discriminated return shape based on FactsBackstopCtx.mode. */
 export type FactsBackstopResult =
@@ -78,7 +94,7 @@ export type FactsBackstopResult =
       mode: 'queue';
       enqueued: boolean;
       queueDepth: number;
-      skipped?: 'extraction_disabled' | 'queue_overflow' | 'queue_shutdown' | `eligibility_failed:${string}`;
+      skipped?: 'extraction_disabled' | 'queue_overflow' | 'queue_shutdown' | ProvenanceSkip | `eligibility_failed:${string}`;
     }
   | {
       mode: 'inline';
@@ -86,7 +102,7 @@ export type FactsBackstopResult =
       duplicate: number;
       superseded: number;
       fact_ids: number[];
-      skipped?: 'extraction_disabled' | `eligibility_failed:${string}`;
+      skipped?: 'extraction_disabled' | ProvenanceSkip | `eligibility_failed:${string}`;
     };
 
 interface ParsedPageInput {
@@ -155,6 +171,35 @@ export async function runFactsBackstop(
       : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped };
   }
 
+  // Bind automatic extraction to the exact canonical Markdown bytes that
+  // will later be mutated. This is intentionally separate from the DB
+  // compiled_truth digest: both projections must retain their queued revision.
+  const { createHash } = await import('node:crypto');
+  const { existsSync, readFileSync } = await import('node:fs');
+  const { lookupSourceLocalPath, resolveFactsFenceFileTarget } = await import('./fence-write.ts');
+  const localPath = await lookupSourceLocalPath(ctx.engine, ctx.sourceId);
+  if (localPath === null) {
+    return mode === 'queue'
+      ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'source_local_path_missing' }
+      : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'source_local_path_missing' };
+  }
+  const { filePath } = resolveFactsFenceFileTarget(localPath, parsedPage.slug, ctx.sourceId);
+  if (!existsSync(filePath)) {
+    return mode === 'queue'
+      ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'source_file_missing' }
+      : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'source_file_missing' };
+  }
+  const canonicalFileSha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex');
+  if (ctx.sourceFileSha256 && ctx.sourceFileSha256 !== canonicalFileSha256) {
+    return mode === 'queue'
+      ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'stale_source_file_revision' }
+      : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'stale_source_file_revision' };
+  }
+  const revisionCtx: FactsBackstopCtx = {
+    ...ctx,
+    sourceFileSha256: ctx.sourceFileSha256 ?? canonicalFileSha256,
+  };
+
   // --- Mode dispatch ---
   if (mode === 'queue') {
     // Local patch 2026-06-11: in a one-shot CLI process the in-process queue
@@ -169,13 +214,12 @@ export async function runFactsBackstop(
       try {
         const { MinionQueue } = await import('../minions/queue.ts');
         const { createHash } = await import('node:crypto');
-        const contentHash = createHash('sha256')
+        const compiledTruthSha256 = createHash('sha256')
           .update(parsedPage.compiled_truth)
-          .digest('hex')
-          .slice(0, 16);
+          .digest('hex');
         const minions = new MinionQueue(ctx.engine);
         await minions.add(
-          'facts-absorb',
+          'facts-absorb-v2',
           {
             slug: parsedPage.slug,
             sourceId: ctx.sourceId,
@@ -183,13 +227,16 @@ export async function runFactsBackstop(
             sessionId: ctx.sessionId,
             notabilityFilter: ctx.notabilityFilter ?? 'all',
             visibility: ctx.visibility ?? 'private',
+            compiledTruthSha256,
+            canonicalFileSha256: revisionCtx.sourceFileSha256,
+            provenanceVersion: 2,
             ...(ctx.model ? { model: ctx.model } : {}),
           },
           {
             queue: 'default',
             // Content-hash key: re-submits after edits, dedups rapid
             // identical writes (idempotent ON CONFLICT returns existing row).
-            idempotency_key: `facts-absorb:${ctx.sourceId}:${parsedPage.slug}:${contentHash}`,
+            idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${parsedPage.slug}:${compiledTruthSha256}:${revisionCtx.sourceFileSha256}`,
             max_attempts: 3,
             timeout_ms: 180_000,
           },
@@ -211,7 +258,7 @@ export async function runFactsBackstop(
       // increments only). Now they land in ingest_log so doctor +
       // dashboard surface failure modes per source.
       try {
-        await runPipeline(parsedPage, ctx, signal);
+        await runPipeline(parsedPage, revisionCtx, signal);
       } catch (err) {
         const { classifyFactsAbsorbError, writeFactsAbsorbLog } = await import('./absorb-log.ts');
         const reason = classifyFactsAbsorbError(err);
@@ -242,7 +289,7 @@ export async function runFactsBackstop(
   // (the explicit-call contract). Unlike queue mode, we don't absorb-log
   // here because the caller decides whether the failure is interesting
   // enough to record (vs. retry, vs. surface directly to the user).
-  const r = await runPipeline(parsedPage, ctx, ctx.abortSignal);
+  const r = await runPipeline(parsedPage, revisionCtx, ctx.abortSignal);
   return { mode: 'inline', ...r };
 }
 
@@ -266,10 +313,11 @@ export async function runFactsBackstop(
 export async function runFactsPipeline(
   turnText: string,
   ctx: FactsBackstopCtx,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
+): Promise<PipelineResult> {
   return runPipelineWithBody({
     turnText,
     isDreamGenerated: false,
+    sourceMarkdownSlug: undefined,
   }, ctx, ctx.abortSignal);
 }
 
@@ -286,11 +334,13 @@ async function runPipeline(
   parsedPage: ParsedPageInput,
   ctx: FactsBackstopCtx,
   abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
+): Promise<PipelineResult> {
   return runPipelineWithBody(
     {
       turnText: parsedPage.compiled_truth,
       isDreamGenerated: false,  // eligibility check already rejected dream pages
+      sourceMarkdownSlug: parsedPage.slug,
+      expectedFileSha256: ctx.sourceFileSha256,
     },
     ctx,
     abortSignal,
@@ -324,10 +374,10 @@ async function runPipeline(
  * fallback regardless of local_path.
  */
 async function runPipelineWithBody(
-  input: { turnText: string; isDreamGenerated: boolean },
+  input: { turnText: string; isDreamGenerated: boolean; sourceMarkdownSlug?: string; expectedFileSha256?: string },
   ctx: FactsBackstopCtx,
   abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[] }> {
+): Promise<PipelineResult> {
   const { extractFactsFromTurn } = await import('./extract.ts');
   const { resolveEntitySlug } = await import('../entities/resolve.ts');
   const { cosineSimilarity } = await import('./classify.ts');
@@ -370,9 +420,13 @@ async function runPipelineWithBody(
     // D4: notability filter applied post-extraction, pre-insert.
     if (filter === 'high-only' && f.notability !== 'high') continue;
 
-    const resolvedSlug = f.entity_slug
+    // Page-triggered absorption is source-anchored: model-extracted entities
+    // may describe the claim subject, but must never choose the canonical
+    // Markdown destination. Explicit raw `extract_facts` calls do not carry a
+    // sourceMarkdownSlug and retain the entity-oriented routing contract.
+    const resolvedSlug = input.sourceMarkdownSlug ?? (f.entity_slug
       ? await resolveEntitySlug(ctx.engine, ctx.sourceId, f.entity_slug)
-      : null;
+      : null);
 
     // Dedup against DB candidates (correct per Codex Q7: fence rows
     // have no embeddings; FS lock + sync invariant means DB == fence
@@ -428,6 +482,20 @@ async function runPipelineWithBody(
   // means thin-client / no FS — fall through to legacy DB-only for
   // every fact.
   const localPath = await lookupSourceLocalPath(ctx.engine, ctx.sourceId);
+
+  // Automatic page-triggered extraction is Markdown-first and must be
+  // replayable from the canonical source page. A missing filesystem target
+  // is therefore a hard stop, not permission to create DB-only facts with
+  // null source_markdown_slug. Raw entity-oriented extract_facts calls do not
+  // carry sourceMarkdownSlug and retain thin-client compatibility below.
+  if (localPath === null && input.sourceMarkdownSlug !== undefined) {
+    warnOnce(
+      'facts:source-anchored-local-path-missing',
+      '[facts] refusing page-triggered fact persistence because sources.local_path is unset for source_id=' +
+      ctx.sourceId + '; no DB-only fallback is allowed for source-anchored extraction.',
+    );
+    return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [] };
+  }
 
   // Phase 4: legacy DB-only fallback for unparented + thin-client.
   // Single-row engine.insertFact preserves the v0.31 semantics for
@@ -489,11 +557,20 @@ async function runPipelineWithBody(
 
     const result = await writeFactsToFence(
       ctx.engine,
-      { sourceId: ctx.sourceId, localPath, slug },
+      {
+        sourceId: ctx.sourceId,
+        localPath,
+        slug,
+        requireExisting: input.sourceMarkdownSlug !== undefined,
+        expectedFileSha256: input.expectedFileSha256,
+      },
       inputFacts,
     );
 
-    if (result.fenceWriteFailed) {
+    if (result.staleAtCommit) {
+      return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'stale_at_commit' };
+    }
+    if (result.fenceWriteFailed || result.sourceMissing) {
       // Fence parse-validate rejected the .tmp; .tmp stays as
       // quarantine. The JSONL log is the operator surface. Treat
       // every fact in this entity group as not-inserted (no fact_id

@@ -9,6 +9,7 @@ import { MinionWorker } from '../core/minions/worker.ts';
 import { WORKER_EXIT_RSS_WATCHDOG } from '../core/minions/worker-exit-codes.ts';
 import type { MinionHandler, MinionJob, MinionJobStatus } from '../core/minions/types.ts';
 import type { PaceKeyOverrides } from '../core/pace-mode.ts';
+import { createHash } from 'node:crypto';
 import { loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
 import { parseNiceValue, applyNiceness, getEffectiveNiceness, formatNice } from '../core/minions/niceness.ts';
@@ -1677,12 +1678,31 @@ export async function registerBuiltinHandlers(
   // long-lived worker does the LLM work here. Inline mode: errors throw,
   // so minion retry/backoff handles transient gateway failures and real
   // failures stay visible in `gbrain jobs list --status failed`.
-  worker.register('facts-absorb', async (job) => {
+  worker.register('facts-absorb-v2', async (job) => {
     const slug = typeof job.data.slug === 'string' ? job.data.slug : '';
     if (!slug) throw new Error('facts-absorb job requires data.slug');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : 'default';
     const page = await engine.getPage(slug, { sourceId });
     if (!page) return { skipped: 'page_missing', slug, sourceId };
+    const expectedHash = typeof job.data.compiledTruthSha256 === 'string'
+      ? job.data.compiledTruthSha256
+      : null;
+    const canonicalFileSha256 = typeof job.data.canonicalFileSha256 === 'string'
+      ? job.data.canonicalFileSha256
+      : null;
+    if (
+      job.data.provenanceVersion !== 2 ||
+      !expectedHash ||
+      !canonicalFileSha256 ||
+      !/^[a-f0-9]{64}$/.test(expectedHash) ||
+      !/^[a-f0-9]{64}$/.test(canonicalFileSha256)
+    ) {
+      return { skipped: 'missing_provenance', slug, sourceId };
+    }
+    const actualHash = createHash('sha256').update(page.compiled_truth).digest('hex');
+    if (actualHash !== expectedHash) {
+      return { skipped: 'stale_source_revision', slug, sourceId };
+    }
     const { runFactsBackstop } = await import('../core/facts/backstop.ts');
     const KNOWN_SOURCES = ['sync:import', 'mcp:put_page', 'mcp:extract_facts', 'file_upload', 'code_import'] as const;
     const source = (KNOWN_SOURCES as readonly string[]).includes(job.data.source as string)
@@ -1703,6 +1723,7 @@ export async function registerBuiltinHandlers(
         mode: 'inline',
         notabilityFilter: job.data.notabilityFilter === 'high-only' ? 'high-only' : 'all',
         visibility: job.data.visibility === 'world' ? 'world' : 'private',
+        sourceFileSha256: canonicalFileSha256,
         ...(typeof job.data.model === 'string' && job.data.model ? { model: job.data.model } : {}),
       },
     );
