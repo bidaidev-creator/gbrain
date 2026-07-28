@@ -241,7 +241,7 @@ describe('facts-absorb-v2 handler provenance', () => {
       }));
 
       const queue = new MinionQueue(engine);
-      const legacy = await queue.add('facts-absorb', { legacyPayload: true }, { queue: 'coexistence' });
+      const legacy = await queue.add('facts-absorb', { legacyPayload: true }, { queue: 'default' });
       const v2 = await queue.add('facts-absorb-v2', {
         slug,
         sourceId: 'default',
@@ -249,12 +249,12 @@ describe('facts-absorb-v2 handler provenance', () => {
         compiledTruthSha256: sha256(body),
         canonicalFileSha256: sha256(body),
         provenanceVersion: 2,
-      }, { queue: 'coexistence' });
+      }, { queue: 'facts-provenance-v2-live' });
       const [legacyBefore] = await engine.executeRaw<Record<string, unknown>>(
         `SELECT * FROM minion_jobs WHERE id = $1`, [legacy.id],
       );
 
-      const worker = new MinionWorker(engine, { queue: 'coexistence', pollInterval: 10 });
+      const worker = new MinionWorker(engine, { queue: 'facts-provenance-v2-live', pollInterval: 10 });
       await registerBuiltinHandlers(worker, engine, { quiet: true });
       const running = worker.start();
       let completed = false;
