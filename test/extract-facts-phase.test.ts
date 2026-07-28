@@ -10,9 +10,13 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
 import { parseFactsFence } from '../src/core/facts-fence.ts';
+import { writeFactsToFence } from '../src/core/facts/fence-write.ts';
 
 let engine: PGLiteEngine;
 
@@ -388,6 +392,121 @@ describe('runExtractFacts — multi-source isolation', () => {
     );
     expect(homeRows.rows).toHaveLength(1);
     expect(homeRows.rows[0].fact).toBe('home fact');
+  });
+});
+
+describe('runExtractFacts — writer serialization', () => {
+  test('waits for an in-flight canonical writer and reconciles from the committed file', async () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'facts-reconcile-race-'));
+    const slug = 'people/race';
+    const oldBody = FACT_FENCE(
+      `| 1 | Existing fact | fact | 1.0 | world | medium | 2026-01-01 |  | seed |  |`,
+    );
+    mkdirSync(join(brainDir, 'people'), { recursive: true });
+    writeFileSync(join(brainDir, `${slug}.md`), oldBody, 'utf-8');
+    await putPage(slug, oldBody);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (engine as any).db.query(
+      `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+      [brainDir],
+    );
+    await runExtractFacts(engine, { slugs: [slug] });
+
+    const originalInsertFacts = engine.insertFacts.bind(engine);
+    let releaseWriter!: () => void;
+    const writerCanFinish = new Promise<void>(resolve => { releaseWriter = resolve; });
+    let writerStamped!: () => void;
+    const writerStampedDb = new Promise<void>(resolve => { writerStamped = resolve; });
+    // Hold the writer after its DB stamp but before writeFactsToFence releases
+    // the page lock. The old reconcile path ignored that lock, read stale
+    // page.compiled_truth, and deleted the newly stamped row.
+    engine.insertFacts = async (...args) => {
+      const result = await originalInsertFacts(...args);
+      const rows = args[0];
+      if (rows.some(row => row.fact === 'New canonical fact')) {
+        writerStamped();
+        await writerCanFinish;
+      }
+      return result;
+    };
+
+    try {
+      const writer = writeFactsToFence(
+        engine,
+        { sourceId: 'default', localPath: brainDir, slug, requireExisting: true },
+        [{
+          fact: 'New canonical fact',
+          kind: 'fact',
+          notability: 'high',
+          source: 'mcp:put_page',
+          visibility: 'private',
+          confidence: 1,
+          validFrom: new Date('2026-07-28T00:00:00Z'),
+          embedding: null,
+          sessionId: null,
+        }],
+      );
+      await writerStampedDb;
+
+      let reconcileFinished = false;
+      const reconcile = runExtractFacts(engine, { slugs: [slug] })
+        .then(result => { reconcileFinished = true; return result; });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(reconcileFinished).toBe(false);
+
+      releaseWriter();
+      await writer;
+      await reconcile;
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const rows = await (engine as any).db.query(
+        `SELECT fact FROM facts WHERE source_markdown_slug = $1 ORDER BY row_num`,
+        [slug],
+      );
+      expect(rows.rows.map((row: { fact: string }) => row.fact)).toEqual([
+        'Existing fact',
+        'New canonical fact',
+      ]);
+    } finally {
+      releaseWriter();
+      engine.insertFacts = originalInsertFacts;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (engine as any).db.query(
+        `UPDATE sources SET local_path = NULL WHERE id = 'default'`,
+      );
+      rmSync(brainDir, { recursive: true, force: true });
+    }
+  });
+
+  test('missing canonical Markdown fails closed without deleting indexed facts', async () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'facts-reconcile-missing-'));
+    const slug = 'people/missing-canonical';
+    await putPage(slug, FACT_FENCE(
+      `| 1 | Preserve this fact | fact | 1.0 | world | medium | 2026-01-01 |  | seed |  |`,
+    ));
+    await runExtractFacts(engine, { slugs: [slug] });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (engine as any).db.query(
+      `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+      [brainDir],
+    );
+
+    try {
+      const result = await runExtractFacts(engine, { slugs: [slug] });
+      expect(result.warnings.some(w => w.includes('canonical facts source missing'))).toBe(true);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const rows = await (engine as any).db.query(
+        `SELECT fact FROM facts WHERE source_markdown_slug = $1`,
+        [slug],
+      );
+      expect(rows.rows.map((row: { fact: string }) => row.fact)).toEqual(['Preserve this fact']);
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (engine as any).db.query(
+        `UPDATE sources SET local_path = NULL WHERE id = 'default'`,
+      );
+      rmSync(brainDir, { recursive: true, force: true });
+    }
   });
 });
 

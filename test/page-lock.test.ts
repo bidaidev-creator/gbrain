@@ -1,8 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, utimesSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, statSync, utimesSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { acquirePageLock, withPageLock } from '../src/core/page-lock.ts';
 
 let tmp: string;
@@ -18,6 +19,11 @@ afterEach(() => {
 function lockFile(slug: string) {
   const sha = createHash('sha256').update(slug).digest('hex');
   return join(tmp, `${sha}.lock`);
+}
+
+function exitedPid(): number {
+  const result = spawnSync('/bin/sh', ['-c', 'echo $$'], { encoding: 'utf-8' });
+  return Number.parseInt(result.stdout.trim(), 10);
 }
 
 describe('acquirePageLock', () => {
@@ -43,12 +49,12 @@ describe('acquirePageLock', () => {
     // Write a fake stale lock with a non-existent PID.
     const path = lockFile(slug);
     require('node:fs').mkdirSync(tmp, { recursive: true });
-    writeFileSync(path, `999999999\n2024-01-01T00:00:00Z\n`);
+    writeFileSync(path, `${exitedPid()}\n`);
     // Backdate mtime by 10 minutes.
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
     utimesSync(path, tenMinAgo, tenMinAgo);
 
-    const lock = await acquirePageLock(slug, { lockRoot: tmp });
+    const lock = await acquirePageLock(slug, { lockRoot: tmp, timeoutMs: 2_000 });
     expect(lock).not.toBeNull();
     // We replaced the stale content with our own pid + fresh timestamp.
     const content = readFileSync(path, 'utf-8').trim();
@@ -61,23 +67,22 @@ describe('acquirePageLock', () => {
     const path = lockFile(slug);
     require('node:fs').mkdirSync(tmp, { recursive: true });
     // PID 999999999 is virtually guaranteed to not exist.
-    writeFileSync(path, `999999999\n${new Date().toISOString()}\n`);
-    const lock = await acquirePageLock(slug, { lockRoot: tmp });
+    writeFileSync(path, `${exitedPid()}\n`);
+    const lock = await acquirePageLock(slug, { lockRoot: tmp, timeoutMs: 2_000 });
     expect(lock).not.toBeNull();
     await lock!.release();
   });
 
-  test('refresh() updates timestamp', async () => {
+  test('refresh() updates lock mtime', async () => {
     const lock = await acquirePageLock('test/refresh', { lockRoot: tmp });
     expect(lock).not.toBeNull();
     const path = lockFile('test/refresh');
-    const t1 = readFileSync(path, 'utf-8');
+    const t1 = statSync(path).mtimeMs;
     await new Promise(r => setTimeout(r, 50));
     await lock!.refresh();
-    const t2 = readFileSync(path, 'utf-8');
-    // Same pid, different timestamp.
-    expect(t1.split('\n')[0]).toBe(t2.split('\n')[0]);
-    expect(t1).not.toBe(t2);
+    const t2 = statSync(path).mtimeMs;
+    expect(readFileSync(path, 'utf-8').trim()).toBe(String(process.pid));
+    expect(t2).toBeGreaterThan(t1);
     await lock!.release();
   });
 
@@ -85,12 +90,12 @@ describe('acquirePageLock', () => {
     const slug = 'test/foreign-release';
     const path = lockFile(slug);
     require('node:fs').mkdirSync(tmp, { recursive: true });
-    writeFileSync(path, `999999999\n${new Date().toISOString()}\n`);
+    writeFileSync(path, `${exitedPid()}\n`);
     // Acquire — this rewrites the lock with our pid.
-    const lock = await acquirePageLock(slug, { lockRoot: tmp });
+    const lock = await acquirePageLock(slug, { lockRoot: tmp, timeoutMs: 2_000 });
     expect(lock).not.toBeNull();
     // Manually rewrite with a foreign pid.
-    writeFileSync(path, `888888888\n${new Date().toISOString()}\n`);
+    writeFileSync(path, '888888888\n');
     // Release should be a no-op (different pid).
     await lock!.release();
     expect(existsSync(path)).toBe(true);

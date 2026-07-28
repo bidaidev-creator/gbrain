@@ -18,7 +18,7 @@
  *   6. releases the lock (auto via withPageLock)
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import type { BrainEngine, TakeKind } from '../core/engine.ts';
 import {
@@ -29,6 +29,7 @@ import {
 } from '../core/takes-fence.ts';
 import { withPageLock } from '../core/page-lock.ts';
 import { resolveSourceId } from '../core/source-resolver.ts';
+import { validateSlug } from '../core/utils.ts';
 
 // --- Helpers ---
 
@@ -42,18 +43,33 @@ function flagPresent(args: string[], name: string): boolean {
   return args.includes(name);
 }
 
-async function resolveBrainDir(engine: BrainEngine | null, explicitDir: string | null): Promise<string> {
-  if (explicitDir) {
-    if (!existsSync(explicitDir)) {
-      console.error(`--dir path does not exist: ${explicitDir}`);
-      process.exit(1);
-    }
-    return explicitDir;
+async function resolveBrainDir(
+  engine: BrainEngine,
+  explicitDir: string | null,
+  sourceId: string,
+): Promise<string> {
+  const rows = await engine.executeRaw<{ local_path: string | null }>(
+    `SELECT local_path FROM sources WHERE id = $1 LIMIT 1`,
+    [sourceId],
+  );
+  const sourcePath = rows[0]?.local_path ?? null;
+  if (sourceId !== 'default' && !sourcePath) {
+    throw new Error(`Source "${sourceId}" has no local_path; refusing a source-qualified Markdown write`);
   }
-  if (engine) {
-    const configured = await engine.getConfig('sync.repo_path');
-    if (configured && existsSync(configured)) return configured;
+  if (explicitDir && !existsSync(explicitDir)) {
+    throw new Error(`--dir path does not exist: ${explicitDir}`);
   }
+  if (sourcePath && !existsSync(sourcePath)) {
+    throw new Error(`Source "${sourceId}" local_path does not exist: ${sourcePath}`);
+  }
+  if (sourcePath && explicitDir && realpathSync(sourcePath) !== realpathSync(explicitDir)) {
+    throw new Error(`--dir does not match source "${sourceId}" local_path`);
+  }
+  if (sourcePath) return realpathSync(sourcePath);
+  if (explicitDir) return realpathSync(explicitDir);
+
+  const configured = await engine.getConfig('sync.repo_path');
+  if (configured && existsSync(configured)) return realpathSync(configured);
   console.error('No brain directory configured. Pass --dir <path> or run `gbrain init` first.');
   process.exit(1);
 }
@@ -190,11 +206,12 @@ async function cmdSearch(engine: BrainEngine, args: string[]): Promise<void> {
 }
 
 async function cmdAdd(engine: BrainEngine, args: string[], sourceId?: string): Promise<void> {
-  const slug = args[0];
-  if (!slug) {
+  const rawSlug = args[0];
+  if (!rawSlug) {
     console.error('Usage: gbrain takes add <slug> --claim "..." --kind <k> --who <h> [--weight 0.5] [--source "..."] [--since YYYY-MM]');
     process.exit(1);
   }
+  const slug = validateSlug(rawSlug);
   const claim = flagValue(args, '--claim');
   if (!claim) { console.error('Missing --claim'); process.exit(1); }
   const kind = ensureKind(flagValue(args, '--kind'));
@@ -204,7 +221,7 @@ async function cmdAdd(engine: BrainEngine, args: string[], sourceId?: string): P
   const source = flagValue(args, '--source');
   const since = flagValue(args, '--since');
   const dirArg = flagValue(args, '--dir');
-  const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+  const brainDir = await resolveBrainDir(engine, dirArg ?? null, sourceId ?? 'default');
 
   await withPageLock(slug, async () => {
     const path = pageFilePath(brainDir, slug);
@@ -221,16 +238,17 @@ async function cmdAdd(engine: BrainEngine, args: string[], sourceId?: string): P
       since_date: since, source, active: true, superseded_by: null,
     }]);
     console.log(`Added take #${rowNum} to ${slug}.`);
-  });
+  }, { sourceId: sourceId ?? 'default' });
 }
 
 async function cmdUpdate(engine: BrainEngine, args: string[], sourceId?: string): Promise<void> {
-  const slug = args[0];
+  const rawSlug = args[0];
   const rowNumStr = flagValue(args, '--row');
-  if (!slug || !rowNumStr) {
+  if (!rawSlug || !rowNumStr) {
     console.error('Usage: gbrain takes update <slug> --row N [--weight 0.7] [--source "..."] [--since YYYY-MM]');
     process.exit(1);
   }
+  const slug = validateSlug(rawSlug);
   const rowNum = parseInt(rowNumStr, 10);
   const fields: { weight?: number; source?: string; since_date?: string } = {};
   const w = flagValue(args, '--weight');
@@ -240,7 +258,7 @@ async function cmdUpdate(engine: BrainEngine, args: string[], sourceId?: string)
   const since = flagValue(args, '--since');
   if (since !== undefined) fields.since_date = since;
   const dirArg = flagValue(args, '--dir');
-  const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+  const brainDir = await resolveBrainDir(engine, dirArg ?? null, sourceId ?? 'default');
 
   await withPageLock(slug, async () => {
     const pageId = await getPageId(engine, slug, sourceId);
@@ -271,21 +289,22 @@ async function cmdUpdate(engine: BrainEngine, args: string[], sourceId?: string)
     const out = body.slice(0, beginIdx) + newFence + body.slice(endIdx + TAKES_FENCE_END.length);
     writeBody(path, out);
     console.log(`Updated take #${rowNum} on ${slug}.`);
-  });
+  }, { sourceId: sourceId ?? 'default' });
 }
 
 async function cmdSupersede(engine: BrainEngine, args: string[], sourceId?: string): Promise<void> {
-  const slug = args[0];
+  const rawSlug = args[0];
   const rowNumStr = flagValue(args, '--row');
-  if (!slug || !rowNumStr) {
+  if (!rawSlug || !rowNumStr) {
     console.error('Usage: gbrain takes supersede <slug> --row N --claim "..." [--kind k] [--who h] [--weight 0.5] [--source "..."]');
     process.exit(1);
   }
+  const slug = validateSlug(rawSlug);
   const rowNum = parseInt(rowNumStr, 10);
   const claim = flagValue(args, '--claim');
   if (!claim) { console.error('Missing --claim'); process.exit(1); }
   const dirArg = flagValue(args, '--dir');
-  const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+  const brainDir = await resolveBrainDir(engine, dirArg ?? null, sourceId ?? 'default');
 
   await withPageLock(slug, async () => {
     const pageId = await getPageId(engine, slug, sourceId);
@@ -319,19 +338,20 @@ async function cmdSupersede(engine: BrainEngine, args: string[], sourceId?: stri
       console.warn(`[takes supersede] DB updated but markdown lacks row #${rowNum}; only DB written.`);
     }
     console.log(`Superseded #${dbResult.oldRow} → new #${dbResult.newRow} on ${slug}.`);
-  });
+  }, { sourceId: sourceId ?? 'default' });
 }
 
 async function cmdResolve(engine: BrainEngine, args: string[], sourceId?: string): Promise<void> {
-  const slug = args[0];
+  const rawSlug = args[0];
   const rowNumStr = flagValue(args, '--row');
   const qualityStr = flagValue(args, '--quality');
   const outcomeStr = flagValue(args, '--outcome');
-  if (!slug || !rowNumStr || (!qualityStr && !outcomeStr)) {
+  if (!rawSlug || !rowNumStr || (!qualityStr && !outcomeStr)) {
     console.error('Usage: gbrain takes resolve <slug> --row N --quality correct|incorrect|partial|unresolvable [--evidence "..."] [--value N --unit usd|pct|count] [--by <slug>]');
     console.error('       (back-compat) gbrain takes resolve <slug> --row N --outcome true|false [...]');
     process.exit(1);
   }
+  const slug = validateSlug(rawSlug);
   if (qualityStr && outcomeStr) {
     console.error('Error: --quality and --outcome are mutually exclusive (choose one).');
     process.exit(1);
@@ -381,7 +401,7 @@ async function cmdResolve(engine: BrainEngine, args: string[], sourceId?: string
   // The renderer conditionally widens the table to 13 columns when at least one
   // row has resolution data; pages with no resolved rows keep the 7-col shape.
   // Round-trip via parseTakesFence + renderTakesFence preserves all rows.
-  const brainDir = await resolveBrainDir(engine, dirArg ?? null);
+  const brainDir = await resolveBrainDir(engine, dirArg ?? null, sourceId ?? 'default');
   await withPageLock(slug, async () => {
     const path = pageFilePath(brainDir, slug);
     const body = readBodyOrEmpty(path);
@@ -418,7 +438,7 @@ async function cmdResolve(engine: BrainEngine, args: string[], sourceId?: string
     const endIdx = body.indexOf(TAKES_FENCE_END, beginIdx + TAKES_FENCE_BEGIN.length);
     const out = body.slice(0, beginIdx) + newFence + body.slice(endIdx + TAKES_FENCE_END.length);
     writeBody(path, out);
-  });
+  }, { sourceId: sourceId ?? 'default' });
 
   const finalQuality = quality ?? (outcome === true ? 'correct' : outcome === false ? 'incorrect' : 'unknown');
   const valueSummary = valueStr ? ` value=${value}${unit ? ` ${unit}` : ''}` : '';
@@ -672,33 +692,30 @@ async function cmdExtract(engine: BrainEngine, rest: string[]): Promise<void> {
  * Inserts a `<!-- gbrain:revisit -->` cursor marker at the bottom of the
  * page body so the editor opens with intent visible.
  */
-async function cmdRevisit(_engine: BrainEngine, rest: string[]): Promise<void> {
-  const slug = rest[0];
-  if (!slug) {
+async function cmdRevisit(engine: BrainEngine, rest: string[]): Promise<void> {
+  const rawSlug = rest[0];
+  if (!rawSlug) {
     process.stderr.write('Usage: gbrain takes revisit <slug>\n');
     process.exit(1);
   }
-  const { existsSync, readFileSync, writeFileSync } = await import('node:fs');
-  const { join } = await import('node:path');
+  const slug = validateSlug(rawSlug);
   const { execFileSync, spawnSync } = await import('node:child_process');
-  const { loadConfig } = await import('../core/config.ts');
-  const cfg = loadConfig();
-  const repoPath = (cfg as { sync?: { repo_path?: string } } | null)?.sync?.repo_path;
-  if (!repoPath) {
-    process.stderr.write('No brain repo configured. Run `gbrain config set sync.repo_path /path/to/brain`.\n');
-    process.exit(1);
-  }
+  const sourceId = await resolveTakesSourceId(engine);
+  const repoPath = await resolveBrainDir(engine, null, sourceId);
   const filePath = join(repoPath, `${slug}.md`);
   if (!existsSync(filePath)) {
     process.stderr.write(`Page not found: ${filePath}\n`);
     process.exit(1);
   }
-  // Append a cursor marker if not already present.
-  const existing = readFileSync(filePath, 'utf8');
-  const marker = '\n<!-- gbrain:revisit -->\n';
-  if (!existing.includes('<!-- gbrain:revisit -->')) {
-    writeFileSync(filePath, existing + marker);
-  }
+  // Append a cursor marker under the same source-qualified page coordinate
+  // used by facts and takes fence writers; release before launching the editor.
+  await withPageLock(slug, async () => {
+    const existing = readFileSync(filePath, 'utf8');
+    const marker = '\n<!-- gbrain:revisit -->\n';
+    if (!existing.includes('<!-- gbrain:revisit -->')) {
+      writeFileSync(filePath, existing + marker);
+    }
+  }, { sourceId });
   const editor = process.env.EDITOR || process.env.VISUAL || 'vi';
   process.stderr.write(`Opening ${filePath} in ${editor}...\n`);
   // Use spawnSync with stdio:'inherit' so the editor takes the terminal.

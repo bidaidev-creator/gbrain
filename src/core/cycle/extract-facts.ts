@@ -8,7 +8,9 @@
  *
  * Source-of-truth contract: the fence is canonical. For each page in
  * the affected slug set, this phase:
- *   1. Reads the markdown body (DB-side fetch via engine.getPage).
+ *   1. For a locally mounted source, acquires the source-qualified page
+ *      lock and reads canonical Markdown from disk; otherwise preserves the
+ *      explicit thin-client DB fallback.
  *   2. Parses the `## Facts` fence with parseFactsFence.
  *   3. Maps ParsedFact → FenceExtractedFact via extractFactsFromFenceText.
  *   4. De-dupes rows by canonical (claim, source) content key.
@@ -33,6 +35,7 @@
  * while legacy rows linger in the DB.
  */
 
+import { existsSync, readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
 import { upsertExtractRollup } from '../extract/rollup-writer.ts';
@@ -49,6 +52,11 @@ import {
 } from './phantom-redirect.ts';
 import { embed, isAvailable } from '../ai/gateway.ts';
 import { isAborted } from '../abort-check.ts';
+import { withPageLock } from '../page-lock.ts';
+import {
+  lookupSourceLocalPath,
+  resolveFactsFenceFileTarget,
+} from '../facts/fence-write.ts';
 
 interface ExistingPageFact {
   fact: string;
@@ -135,6 +143,87 @@ export interface ExtractFactsResult {
   phantomsSkippedDrift: number;
   phantomsLockBusy: boolean;
   phantomsMorePending: boolean;
+}
+
+async function reconcilePageFacts(
+  engine: BrainEngine,
+  slug: string,
+  sourceId: string,
+  body: string,
+  pageEffectiveDateValue: string | Date | null | undefined,
+  opts: ExtractFactsOpts,
+  result: ExtractFactsResult,
+): Promise<void> {
+  const parsed = parseFactsFence(body);
+  if (parsed.warnings.length > 0) {
+    result.warnings.push(...parsed.warnings.map(w => `${slug}: ${w}`));
+  }
+
+  if (parsed.facts.length > 0) result.pagesWithFacts += 1;
+  const pageEffectiveDate = pageEffectiveDateValue
+    ? new Date(pageEffectiveDateValue)
+    : null;
+  const extracted = dedupeFactsByContentKey(
+    extractFactsFromFenceText(parsed.facts, slug, sourceId, { pageEffectiveDate }),
+  );
+
+  if (opts.dryRun) return;
+
+  const existing = await listExistingFactsForPage(engine, slug, sourceId);
+  const existingKeys = new Set(existing.map(f => factContentKey(f.fact, f.source)));
+  const desiredByKey = new Map(extracted.map(f => [factContentKey(f.fact, f.source), f]));
+
+  if (extracted.length === 0) {
+    if (existing.length > 0) {
+      const deleted = await engine.deleteFactsForPage(slug, sourceId, {
+        excludeSourcePrefixes: ['cli:'],
+      });
+      result.factsDeleted += deleted.deleted;
+    }
+    return;
+  }
+
+  const hasStaleExisting = existing.some(f => !desiredByKey.has(factContentKey(f.fact, f.source)));
+  const hasDuplicateExisting = existing.length !== existingKeys.size;
+  const hasRowNumDrift = existing.some(f => {
+    const desired = desiredByKey.get(factContentKey(f.fact, f.source));
+    return desired !== undefined && Number(f.row_num) !== desired.row_num;
+  });
+
+  if (
+    existing.length === extracted.length &&
+    !hasStaleExisting &&
+    !hasDuplicateExisting &&
+    !hasRowNumDrift
+  ) {
+    return;
+  }
+
+  let toInsert = extracted.filter(f => !existingKeys.has(factContentKey(f.fact, f.source)));
+  if (hasStaleExisting || hasDuplicateExisting || hasRowNumDrift) {
+    const deleted = await engine.deleteFactsForPage(slug, sourceId, {
+      excludeSourcePrefixes: ['cli:'],
+    });
+    result.factsDeleted += deleted.deleted;
+    toInsert = extracted;
+  }
+
+  if (isAvailable('embedding') && toInsert.length > 0) {
+    try {
+      const embeddings = await embed(toInsert.map(e => e.fact), { abortSignal: opts.signal });
+      for (let i = 0; i < toInsert.length && i < embeddings.length; i++) {
+        toInsert[i].embedding = embeddings[i];
+      }
+    } catch (err) {
+      result.warnings.push(
+        `${slug}: extract_facts batch embed failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  if (toInsert.length === 0) return;
+  const inserted = await engine.insertFacts(toInsert, { source_id: sourceId }); // gbrain-allow-direct-insert: extract_facts cycle phase reconciles fence → DB
+  result.factsInserted += inserted.inserted;
 }
 
 /**
@@ -255,119 +344,57 @@ export async function runExtractFacts(
     result.pagesScanned += 1;
 
     const page = await engine.getPage(slug, { sourceId });
-    if (!page) {
-      // Slug listed but not in DB — skip silently. The next cycle
-      // will pick it up if it exists.
-      continue;
-    }
+    if (!page) continue;
 
-    const body = page.compiled_truth ?? '';
-    const parsed = parseFactsFence(body);
-    if (parsed.warnings.length > 0) {
-      result.warnings.push(
-        ...parsed.warnings.map(w => `${slug}: ${w}`),
+    const localPath = await lookupSourceLocalPath(engine, sourceId);
+    if (localPath === null) {
+      // Preserve explicit/thin-client compatibility where Markdown is not
+      // locally mounted. There is no filesystem writer to serialize with.
+      await reconcilePageFacts(
+        engine,
+        slug,
+        sourceId,
+        page.compiled_truth ?? '',
+        page.effective_date,
+        opts,
+        result,
       );
-    }
-
-    if (parsed.facts.length > 0) result.pagesWithFacts += 1;
-
-    // v0.35.4 (D-ENG-1) — thread page.effective_date as the fallback
-    // valid_from. Without this, fence rows without explicit `validFrom:`
-    // land with `valid_from = now()` (import timestamp) and every
-    // trajectory query against the page returns import dates instead of
-    // claim dates.
-    const pageEffectiveDate = page.effective_date ? new Date(page.effective_date) : null;
-    const extracted = dedupeFactsByContentKey(
-      extractFactsFromFenceText(parsed.facts, slug, sourceId, { pageEffectiveDate }),
-    );
-
-    if (opts.dryRun) continue;
-
-    // #1781 — reconcile instead of unconditional wipe-and-reinsert. Compare
-    // the fence's canonical (claim, source) row set against the page's
-    // fence-owned DB rows: no-op when already in sync, insert only missing
-    // keys when possible, wipe/reinsert only when stale rows need cleanup.
-    const existing = await listExistingFactsForPage(engine, slug, sourceId);
-    const existingKeys = new Set(existing.map(f => factContentKey(f.fact, f.source)));
-    const desiredByKey = new Map(extracted.map(f => [factContentKey(f.fact, f.source), f]));
-
-    if (extracted.length === 0) {
-      if (existing.length > 0) {
-        // The delete targets source_markdown_slug = slug only, so
-        // NULL-source_markdown_slug legacy rows survive (the
-        // partial-UNIQUE-index keyspace). #1928: `cli:`-origin facts
-        // (conversation facts from extract-conversation-facts) are NOT
-        // fence-owned — the page carries no `## Facts` fence to recreate
-        // them — so they MUST survive this reconcile.
-        const deleted = await engine.deleteFactsForPage(slug, sourceId, {
-          excludeSourcePrefixes: ['cli:'],
-        });
-        result.factsDeleted += deleted.deleted;
-      }
       continue;
     }
 
-    const hasStaleExisting = existing.some(f => !desiredByKey.has(factContentKey(f.fact, f.source)));
-    const hasDuplicateExisting = existing.length !== existingKeys.size;
-    const hasRowNumDrift = existing.some(f => {
-      const desired = desiredByKey.get(factContentKey(f.fact, f.source));
-      return desired !== undefined && Number(f.row_num) !== desired.row_num;
-    });
-
-    if (
-      existing.length === extracted.length &&
-      !hasStaleExisting &&
-      !hasDuplicateExisting &&
-      !hasRowNumDrift
-    ) {
+    let filePath: string;
+    let canonicalSlug: string;
+    try {
+      const target = resolveFactsFenceFileTarget(localPath, slug, sourceId);
+      filePath = target.filePath;
+      canonicalSlug = target.slug;
+    } catch (err) {
+      result.warnings.push(
+        `${slug}: canonical facts target rejected: ${err instanceof Error ? err.message : String(err)}`,
+      );
       continue;
     }
 
-    let toInsert = extracted.filter(f => !existingKeys.has(factContentKey(f.fact, f.source)));
-    if (hasStaleExisting || hasDuplicateExisting || hasRowNumDrift) {
-      // Fall back to the legacy page-level reconcile when old DB rows must
-      // be removed. Same delete scoping as above: legacy
-      // NULL-source_markdown_slug rows and `cli:`-origin conversation
-      // facts (#1928) survive.
-      const deleted = await engine.deleteFactsForPage(slug, sourceId, {
-        excludeSourcePrefixes: ['cli:'],
-      });
-      result.factsDeleted += deleted.deleted;
-      toInsert = extracted;
-    }
-
-    // v0.35.4 (D-CDX-3) — batch-embed before insert. Without this,
-    // cycle-inserted facts land with `embedding = NULL`, which breaks
-    // consolidate's cosine clustering AND the drift_score formula in
-    // find_trajectory. Falls open: if the embedding gateway is
-    // unavailable (no API key configured), facts still insert with
-    // NULL embeddings — drift_score gracefully returns null and
-    // clustering falls back to recency.
-    if (isAvailable('embedding') && toInsert.length > 0) {
-      try {
-        const texts = toInsert.map(e => e.fact);
-        // #1972: forward the abort signal so a cancelled cycle's in-flight
-        // batch embed (a network call) is itself abortable, not just the loop.
-        const embeddings = await embed(texts, { abortSignal: opts.signal });
-        // Defensive: embed should return one vector per input; if the
-        // gateway returns a partial array (provider partial-batch retry
-        // returning fewer than requested), only fill what we have.
-        for (let i = 0; i < toInsert.length && i < embeddings.length; i++) {
-          toInsert[i].embedding = embeddings[i];
+    await withPageLock(
+      canonicalSlug,
+      async () => {
+        if (!existsSync(filePath)) {
+          result.warnings.push(`${slug}: canonical facts source missing at reconcile`);
+          return;
         }
-      } catch (err) {
-        // Embedding failure is non-fatal — facts still get inserted, just
-        // without embeddings. Cycle phase status stays 'ok'.
-        result.warnings.push(
-          `${slug}: extract_facts batch embed failed: ${err instanceof Error ? err.message : String(err)}`,
+        const canonicalBody = readFileSync(filePath, 'utf-8');
+        await reconcilePageFacts(
+          engine,
+          canonicalSlug,
+          sourceId,
+          canonicalBody,
+          page.effective_date,
+          opts,
+          result,
         );
-      }
-    }
-
-    if (toInsert.length === 0) continue;
-
-    const inserted = await engine.insertFacts(toInsert, { source_id: sourceId }); // gbrain-allow-direct-insert: extract_facts cycle phase reconciles fence → DB
-    result.factsInserted += inserted.inserted;
+      },
+      { timeoutMs: 30_000, sourceId },
+    );
   }
 
   // v0.42 Wave B3: receipt + rollup. extract_facts is deterministic

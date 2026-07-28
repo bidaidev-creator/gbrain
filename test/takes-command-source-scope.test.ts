@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runTakes } from '../src/commands/takes.ts';
 import type { BrainEngine, TakeBatchInput } from '../src/core/engine.ts';
+import { acquirePageLock } from '../src/core/page-lock.ts';
 import { withEnv } from './helpers/with-env.ts';
 
 const tmpRoots: string[] = [];
@@ -14,19 +15,26 @@ afterEach(() => {
   }
 });
 
-function makeEngine(opts: { knownSources?: string[] } = {}) {
+function makeEngine(opts: {
+  knownSources?: string[];
+  sourcePaths?: Record<string, string | null>;
+  syncRepo?: string | null;
+} = {}) {
   const added: TakeBatchInput[][] = [];
   const pageLookups: unknown[][] = [];
   const engine = {
-    getConfig: async () => null,
+    getConfig: async (key: string) => key === 'sync.repo_path' ? (opts.syncRepo ?? null) : null,
     executeRaw: async (sql: string, params: unknown[] = []) => {
       if (sql.includes('FROM sources WHERE id = $1')) {
         // Default (no `knownSources` override): every id "exists", matching
         // the original test's assumption. When `knownSources` is passed,
         // only ids in that list resolve — used to simulate a source that
         // was explicitly requested (via GBRAIN_SOURCE) but isn't registered.
-        if (!opts.knownSources) return [{ id: params[0] as string }];
-        return opts.knownSources.includes(params[0] as string) ? [{ id: params[0] as string }] : [];
+        const id = params[0] as string;
+        if (!opts.knownSources) return [{ id, local_path: opts.sourcePaths?.[id] ?? null }];
+        return opts.knownSources.includes(id)
+          ? [{ id, local_path: opts.sourcePaths?.[id] ?? null }]
+          : [];
       }
       if (sql.includes('FROM sources WHERE local_path IS NOT NULL AND id != ')) {
         // resolveSourceId tier 5.5 (sole-non-default-source). No registered
@@ -59,11 +67,91 @@ function makeEngine(opts: { knownSources?: string[] } = {}) {
 }
 
 describe('gbrain takes CLI source scoping', () => {
+  test('a non-default source derives its write path from sources.local_path', async () => {
+    const deptDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-dept-'));
+    const defaultDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-default-'));
+    const home = mkdtempSync(join(tmpdir(), 'gbrain-takes-home-'));
+    tmpRoots.push(deptDir, defaultDir, home);
+    const { engine } = makeEngine({
+      knownSources: ['dept', 'default'],
+      sourcePaths: { dept: deptDir, default: defaultDir },
+      syncRepo: defaultDir,
+    });
+
+    await withEnv({ GBRAIN_SOURCE: 'dept', GBRAIN_HOME: home }, async () => {
+      await runTakes(engine, [
+        'add', 'shared/page',
+        '--claim', 'Dept canonical claim',
+        '--kind', 'take',
+        '--who', 'self',
+      ]);
+    });
+
+    expect(readFileSync(join(deptDir, 'shared/page.md'), 'utf-8')).toContain('Dept canonical claim');
+    expect(existsSync(join(defaultDir, 'shared/page.md'))).toBe(false);
+  });
+
+  test('a source-qualified write rejects --dir pointing at another source checkout', async () => {
+    const deptDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-dept-'));
+    const defaultDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-default-'));
+    const home = mkdtempSync(join(tmpdir(), 'gbrain-takes-home-'));
+    tmpRoots.push(deptDir, defaultDir, home);
+    const { engine, added } = makeEngine({
+      knownSources: ['dept', 'default'],
+      sourcePaths: { dept: deptDir, default: defaultDir },
+    });
+
+    await withEnv({ GBRAIN_SOURCE: 'dept', GBRAIN_HOME: home }, async () => {
+      await expect(runTakes(engine, [
+        'add', 'shared/page',
+        '--claim', 'Wrong checkout',
+        '--kind', 'take',
+        '--who', 'self',
+        '--dir', defaultDir,
+      ])).rejects.toThrow(/does not match source "dept" local_path/);
+    });
+
+    expect(added).toHaveLength(0);
+    expect(existsSync(join(defaultDir, 'shared/page.md'))).toBe(false);
+  });
+
+  test('take and facts writers serialize on the same source-qualified page coordinate', async () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-cross-writer-'));
+    const home = mkdtempSync(join(tmpdir(), 'gbrain-takes-home-'));
+    tmpRoots.push(brainDir, home);
+    const { engine, added } = makeEngine({ sourcePaths: { dept: brainDir } });
+
+    await withEnv({ GBRAIN_SOURCE: 'dept', GBRAIN_HOME: home }, async () => {
+      const factsLock = await acquirePageLock('shared/page', {
+        sourceId: 'dept',
+      });
+      expect(factsLock).not.toBeNull();
+      try {
+        const takeWrite = runTakes(engine, [
+          'add', 'shared/page',
+          '--claim', 'Serialized take',
+          '--kind', 'take',
+          '--who', 'self',
+          '--dir', brainDir,
+        ]);
+        await new Promise(resolve => setTimeout(resolve, 75));
+        expect(added).toHaveLength(0);
+        await factsLock?.release();
+        await takeWrite;
+      } finally {
+        await factsLock?.release();
+      }
+    });
+
+    expect(added).toHaveLength(1);
+    expect(readFileSync(join(brainDir, 'shared/page.md'), 'utf-8')).toContain('Serialized take');
+  });
+
   test('add mirrors to the page in GBRAIN_SOURCE, not an arbitrary same-slug page (#2684)', async () => {
     const brainDir = mkdtempSync(join(tmpdir(), 'gbrain-takes-source-'));
     const home = mkdtempSync(join(tmpdir(), 'gbrain-takes-home-'));
     tmpRoots.push(brainDir, home);
-    const { engine, added, pageLookups } = makeEngine();
+    const { engine, added, pageLookups } = makeEngine({ sourcePaths: { dept: brainDir } });
 
     await withEnv({ GBRAIN_SOURCE: 'dept', GBRAIN_HOME: home }, async () => {
       await runTakes(engine, [

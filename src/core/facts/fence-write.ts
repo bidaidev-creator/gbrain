@@ -196,7 +196,7 @@ export async function writeFactsToFence(
     return { inserted: 0, ids: [] };
   }
 
-  const { filePath } = resolveFactsFenceFileTarget(
+  const { filePath, slug: canonicalSlug } = resolveFactsFenceFileTarget(
     target.localPath,
     target.slug,
     target.sourceId,
@@ -204,7 +204,7 @@ export async function writeFactsToFence(
   const tmpPath = `${filePath}.tmp`;
 
   return withPageLock(
-    target.slug,
+    canonicalSlug,
     async () => {
       // 1. Read existing body or stub-create.
       let body: string;
@@ -297,7 +297,7 @@ export async function writeFactsToFence(
       //    semantic distinction. We only want to insert the NEW rows
       //    (those with row_nums in assignedRowNums), so filter the
       //    re-parsed facts to that subset.
-      const allExtracted = extractFactsFromFenceText(parsed.facts, target.slug, target.sourceId);
+      const allExtracted = extractFactsFromFenceText(parsed.facts, canonicalSlug, target.sourceId);
       const newRowSet = new Set(assignedRowNums);
       const toInsert = allExtracted.filter(r => newRowSet.has(r.row_num));
 
@@ -315,7 +315,7 @@ export async function writeFactsToFence(
       const result = await engine.insertFacts(enriched, { source_id: target.sourceId }); // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
       return { inserted: result.inserted, ids: result.ids };
     },
-    { timeoutMs: 5_000 },
+    { timeoutMs: 5_000, sourceId: target.sourceId },
   );
 }
 
