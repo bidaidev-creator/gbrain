@@ -240,7 +240,7 @@ export async function runFactsBackstop(
             // identical writes (idempotent ON CONFLICT returns existing row).
             idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${parsedPage.slug}:${compiledTruthSha256}:${revisionCtx.sourceFileSha256}`,
             max_attempts: 3,
-            timeout_ms: 180_000,
+            timeout_ms: 600_000,
           },
         );
         return { mode: 'queue', enqueued: true, queueDepth: 0 };

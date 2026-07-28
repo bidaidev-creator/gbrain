@@ -213,8 +213,9 @@ describe('runFactsBackstop — mode: queue', () => {
       data: Record<string, unknown>;
       idempotency_key: string | null;
       queue: string;
+      timeout_ms: number | null;
     }>(
-      `SELECT data, idempotency_key, queue
+      `SELECT data, idempotency_key, queue, timeout_ms
          FROM minion_jobs
         WHERE name = 'facts-absorb-v2'
         ORDER BY id DESC
@@ -223,6 +224,7 @@ describe('runFactsBackstop — mode: queue', () => {
     );
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.queue).toBe('facts-provenance-v2-live');
+    expect(jobs[0]?.timeout_ms).toBe(600_000);
     expect(jobs[0]?.data.provenanceVersion).toBe(2);
     expect(jobs[0]!.data.compiledTruthSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(jobs[0]!.data.canonicalFileSha256).toMatch(/^[a-f0-9]{64}$/);
