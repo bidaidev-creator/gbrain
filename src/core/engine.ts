@@ -1749,7 +1749,11 @@ export interface BrainEngine {
    */
   insertFacts(
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string }>,
-    ctx: { source_id: string },
+    ctx: {
+      source_id: string;
+      /** Atomically replace fence-owned rows for a page before this batch. */
+      replacePage?: { slug: string; excludeSourcePrefixes?: string[] };
+    },
   ): Promise<{ inserted: number; ids: number[] }>;
 
   /**

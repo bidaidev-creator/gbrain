@@ -4104,7 +4104,10 @@ export class PGLiteEngine implements BrainEngine {
 
   async insertFacts(
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string }>,
-    ctx: { source_id: string },
+    ctx: {
+      source_id: string;
+      replacePage?: { slug: string; excludeSourcePrefixes?: string[] };
+    },
   ): Promise<{ inserted: number; ids: number[] }> {
     if (rows.length === 0) return { inserted: 0, ids: [] };
 
@@ -4115,6 +4118,22 @@ export class PGLiteEngine implements BrainEngine {
     // is negligible vs the embedding compute cost.
     const ids = await this.db.transaction(async (tx) => {
       const out: number[] = [];
+      if (ctx.replacePage) {
+        const prefixes = ctx.replacePage.excludeSourcePrefixes ?? [];
+        if (prefixes.length > 0) {
+          await tx.query(
+            `DELETE FROM facts
+               WHERE source_id = $1 AND source_markdown_slug = $2
+                 AND NOT (COALESCE(source, '') LIKE ANY($3::text[]))`,
+            [ctx.source_id, ctx.replacePage.slug, prefixes.map(p => `${p}%`)],
+          );
+        } else {
+          await tx.query(
+            `DELETE FROM facts WHERE source_id = $1 AND source_markdown_slug = $2`,
+            [ctx.source_id, ctx.replacePage.slug],
+          );
+        }
+      }
       for (const input of rows) {
         const validFrom = input.valid_from ?? new Date();
         const validUntil = input.valid_until ?? null;

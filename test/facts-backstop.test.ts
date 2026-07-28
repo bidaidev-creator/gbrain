@@ -346,6 +346,76 @@ describe('runFactsBackstop — page-triggered provenance routing', () => {
     }
   });
 
+  test('atomically replaces pre-existing DB-only page rows when materializing the first fence', async () => {
+    const { mkdtempSync, rmSync, mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join, dirname } = await import('node:path');
+
+    const brainDir = mkdtempSync(join(tmpdir(), 'backstop-db-only-reconcile-'));
+    const sourceSlug = 'meetings/db-only-reconcile';
+    const sourcePath = join(brainDir, `${sourceSlug}.md`);
+    const sourceBody = '# DB-only Reconcile\n\nCanonical source text before its first facts fence.\n';
+
+    try {
+      mkdirSync(dirname(sourcePath), { recursive: true });
+      writeFileSync(sourcePath, sourceBody, 'utf-8');
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [brainDir]);
+      await engine.insertFacts([
+        {
+          fact: 'stale DB-only row one',
+          kind: 'fact',
+          source: 'mcp:put_page',
+          entity_slug: sourceSlug,
+          row_num: 1,
+          source_markdown_slug: sourceSlug,
+        },
+        {
+          fact: 'stale DB-only row two',
+          kind: 'fact',
+          source: 'mcp:put_page',
+          entity_slug: sourceSlug,
+          row_num: 2,
+          source_markdown_slug: sourceSlug,
+        },
+      ], { source_id: 'default' });
+      chatStub([
+        { fact: 'canonical replacement row one', kind: 'fact', notability: 'high', entity: 'readme' },
+        { fact: 'canonical replacement row two', kind: 'fact', notability: 'high', entity: 'readme' },
+        { fact: 'canonical replacement row three', kind: 'fact', notability: 'high', entity: 'readme' },
+      ]);
+
+      const result = await runFactsBackstop(
+        { slug: sourceSlug, type: 'meeting', compiled_truth: LONG_BODY, frontmatter: {} },
+        makeCtx({ mode: 'inline' }),
+      );
+
+      expect(result.mode).toBe('inline');
+      if (result.mode === 'inline') {
+        expect(result.inserted).toBe(3);
+        expect(result.duplicate).toBe(0);
+        expect(result.fact_ids).toHaveLength(3);
+      }
+      const body = readFileSync(sourcePath, 'utf-8');
+      expect(body).toContain('canonical replacement row one');
+      expect(body).not.toContain('stale DB-only row one');
+      const rows = await engine.executeRaw<{ fact: string; row_num: number }>(
+        `SELECT fact, row_num FROM facts
+          WHERE source_id = $1 AND source_markdown_slug = $2
+          ORDER BY row_num`,
+        ['default', sourceSlug],
+      );
+      expect(rows).toEqual([
+        { fact: 'canonical replacement row one', row_num: 1 },
+        { fact: 'canonical replacement row two', row_num: 2 },
+        { fact: 'canonical replacement row three', row_num: 3 },
+      ]);
+    } finally {
+      await engine.deleteFactsForPage(sourceSlug, 'default');
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [testBrainDir]);
+      rmSync(brainDir, { recursive: true, force: true });
+    }
+  });
+
   test('fails closed when the originating Markdown file is missing', async () => {
     const { mkdtempSync, rmSync, existsSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');

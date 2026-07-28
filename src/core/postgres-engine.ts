@@ -4302,7 +4302,10 @@ export class PostgresEngine implements BrainEngine {
 
   async insertFacts(
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string }>,
-    ctx: { source_id: string },
+    ctx: {
+      source_id: string;
+      replacePage?: { slug: string; excludeSourcePrefixes?: string[] };
+    },
   ): Promise<{ inserted: number; ids: number[] }> {
     if (rows.length === 0) return { inserted: 0, ids: [] };
 
@@ -4319,6 +4322,24 @@ export class PostgresEngine implements BrainEngine {
     // canonical source-of-truth direction, not the consolidator path.
     const ids = await sql.begin(async (tx) => {
       const out: number[] = [];
+      if (ctx.replacePage) {
+        const prefixes = ctx.replacePage.excludeSourcePrefixes ?? [];
+        if (prefixes.length > 0) {
+          const patterns = prefixes.map(p => `${p}%`);
+          await tx`
+            DELETE FROM facts
+             WHERE source_id = ${ctx.source_id}
+               AND source_markdown_slug = ${ctx.replacePage.slug}
+               AND NOT (COALESCE(source, '') LIKE ANY(${patterns}))
+          `;
+        } else {
+          await tx`
+            DELETE FROM facts
+             WHERE source_id = ${ctx.source_id}
+               AND source_markdown_slug = ${ctx.replacePage.slug}
+          `;
+        }
+      }
       for (const input of rows) {
         const validFrom = input.valid_from ?? new Date();
         const validUntil = input.valid_until ?? null;

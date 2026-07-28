@@ -255,6 +255,25 @@ export async function writeFactsToFence(
         body = stubEntityPage(target.slug);
       }
 
+      // A first fence can be materialized over older DB-only facts for the
+      // same page. Those rows may already occupy row_num 1..N, so inserting
+      // the new fence rows directly would commit Markdown and then fail the
+      // DB unique key. Detect only this migration shape; normal appends to an
+      // existing fence keep their current insert-only behavior and IDs.
+      const existingFenceFacts = parseFactsFence(body).facts.length;
+      let replaceDbOnlyPage = false;
+      if (existingFenceFacts === 0) {
+        const existingDb = await engine.executeRaw<{ n: string | number }>(
+          `SELECT COUNT(*) AS n
+             FROM facts
+            WHERE source_id = $1
+              AND source_markdown_slug = $2
+              AND COALESCE(source, '') NOT LIKE 'cli:%'`,
+          [target.sourceId, canonicalSlug],
+        );
+        replaceDbOnlyPage = Number(existingDb[0]?.n ?? 0) > 0;
+      }
+
       // 2. Upsert each fact onto the fence in input order. row_num
       //    monotonically increases (max-existing + 1 per call, append-only).
       const assignedRowNums: number[] = [];
@@ -312,7 +331,17 @@ export async function writeFactsToFence(
         source_session: facts[i].sessionId,
       }));
 
-      const result = await engine.insertFacts(enriched, { source_id: target.sourceId }); // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
+      const result = await engine.insertFacts(enriched, {
+        source_id: target.sourceId,
+        ...(replaceDbOnlyPage
+          ? {
+              replacePage: {
+                slug: canonicalSlug,
+                excludeSourcePrefixes: ['cli:'],
+              },
+            }
+          : {}),
+      }); // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
       return { inserted: result.inserted, ids: result.ids };
     },
     { timeoutMs: 5_000, sourceId: target.sourceId },
