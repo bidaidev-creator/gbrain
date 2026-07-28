@@ -235,7 +235,7 @@ export async function runFactsBackstop(
             ...(ctx.model ? { model: ctx.model } : {}),
           },
           {
-            queue: 'default',
+            queue: 'facts-provenance-v2-live',
             // Content-hash key: re-submits after edits, dedups rapid
             // identical writes (idempotent ON CONFLICT returns existing row).
             idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${parsedPage.slug}:${compiledTruthSha256}:${revisionCtx.sourceFileSha256}`,

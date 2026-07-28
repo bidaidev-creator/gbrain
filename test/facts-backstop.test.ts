@@ -212,8 +212,9 @@ describe('runFactsBackstop — mode: queue', () => {
     const jobs = await engine.executeRaw<{
       data: Record<string, unknown>;
       idempotency_key: string | null;
+      queue: string;
     }>(
-      `SELECT data, idempotency_key
+      `SELECT data, idempotency_key, queue
          FROM minion_jobs
         WHERE name = 'facts-absorb-v2'
         ORDER BY id DESC
@@ -221,6 +222,7 @@ describe('runFactsBackstop — mode: queue', () => {
       [],
     );
     expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.queue).toBe('facts-provenance-v2-live');
     expect(jobs[0]?.data.provenanceVersion).toBe(2);
     expect(jobs[0]!.data.compiledTruthSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(jobs[0]!.data.canonicalFileSha256).toMatch(/^[a-f0-9]{64}$/);

@@ -9,16 +9,25 @@
  */
 
 import { describe, test, expect, beforeAll, beforeEach, afterAll } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetGateway } from '../src/core/ai/gateway.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 
 let engine: PGLiteEngine;
+let testBrainDir: string;
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  testBrainDir = mkdtempSync(join(tmpdir(), 'facts-backstop-gating-'));
+  await engine.executeRaw(
+    `UPDATE sources SET local_path = $1 WHERE id = 'default'`,
+    [testBrainDir],
+  );
 });
 
 // Defense-in-depth: this suite tests the FACTS BACKSTOP gating, not embedding.
@@ -32,7 +41,9 @@ beforeAll(async () => {
 beforeEach(() => { resetGateway(); });
 
 afterAll(async () => {
+  await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
   await engine.disconnect();
+  rmSync(testBrainDir, { recursive: true, force: true });
 });
 
 async function putAndReadBackstop(slug: string, content: string): Promise<{ queued: boolean } | { skipped: string } | undefined> {
