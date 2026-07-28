@@ -72,6 +72,8 @@ export interface FactsBackstopCtx {
   model?: string;
   /** Internal immutable canonical Markdown revision for page-triggered jobs. */
   sourceFileSha256?: string;
+  /** Internal exact-job pilot override; does not change the persisted kill-switch. */
+  overrideDisabled?: boolean;
 }
 
 type ProvenanceSkip =
@@ -156,7 +158,7 @@ export async function runFactsBackstop(
 
   // --- Eligibility + kill-switch gates (run before any LLM cost) ---
   const { isFactsExtractionEnabled } = await import('./extract.ts');
-  const enabled = await isFactsExtractionEnabled(ctx.engine);
+  const enabled = ctx.overrideDisabled || await isFactsExtractionEnabled(ctx.engine);
   if (!enabled) {
     return mode === 'queue'
       ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'extraction_disabled' }

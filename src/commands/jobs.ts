@@ -1708,6 +1708,14 @@ export async function registerBuiltinHandlers(
     const source = (KNOWN_SOURCES as readonly string[]).includes(job.data.source as string)
       ? (job.data.source as typeof KNOWN_SOURCES[number])
       : 'mcp:put_page';
+    let overrideDisabled = false;
+    if (process.env.GBRAIN_FACTS_V2_PILOT_JOB_ID === String(job.id)) {
+      const rows = await engine.executeRaw<{ queue: string }>(
+        `SELECT queue FROM minion_jobs WHERE id = $1`,
+        [job.id],
+      );
+      overrideDisabled = rows[0]?.queue === 'facts-provenance-v2-frozen';
+    }
     return await runFactsBackstop(
       {
         slug: page.slug,
@@ -1724,6 +1732,7 @@ export async function registerBuiltinHandlers(
         notabilityFilter: job.data.notabilityFilter === 'high-only' ? 'high-only' : 'all',
         visibility: job.data.visibility === 'world' ? 'world' : 'private',
         sourceFileSha256: canonicalFileSha256,
+        overrideDisabled,
         ...(typeof job.data.model === 'string' && job.data.model ? { model: job.data.model } : {}),
       },
     );

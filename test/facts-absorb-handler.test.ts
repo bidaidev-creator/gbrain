@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 
 import { registerBuiltinHandlers } from '../src/commands/jobs.ts';
 import {
@@ -115,6 +116,96 @@ describe('facts-absorb-v2 handler provenance', () => {
       slug: 'notes/legacy-payload',
       sourceId: 'default',
     });
+  });
+
+  test('pilot override requires the exact configured job ID on the frozen queue', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-facts-pilot-gate-'));
+    const testJobIds: number[] = [];
+    const slug = 'notes/pilot-gate';
+    const body = 'The private pilot gate fixture belongs only to its canonical origin page. '.repeat(4);
+    const filePath = join(root, `${slug}.md`);
+    mkdirSync(join(root, 'notes'), { recursive: true });
+    writeFileSync(filePath, body);
+
+    try {
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+      await engine.setConfig('facts.extraction_enabled', 'false');
+      await engine.putPage(slug, {
+        type: 'note',
+        title: 'Pilot Gate',
+        compiled_truth: body,
+        timeline: '',
+        frontmatter: {},
+      });
+      __setChatTransportForTests(async (): Promise<ChatResult> => ({
+        text: JSON.stringify({ facts: [{
+          fact: 'The private pilot gate is anchored to its source page.',
+          kind: 'fact',
+          entity: 'readme',
+          confidence: 0.99,
+          notability: 'high',
+        }] }),
+        blocks: [],
+        stopReason: 'end',
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+        model: 'test:stub',
+        providerId: 'test',
+      }));
+      const data = {
+        slug,
+        sourceId: 'default',
+        source: 'mcp:put_page',
+        compiledTruthSha256: sha256(body),
+        canonicalFileSha256: sha256(body),
+        provenanceVersion: 2,
+      };
+      const queue = new MinionQueue(engine);
+      const wrongIdJob = await queue.add('facts-absorb-v2', data, {
+        queue: 'facts-provenance-v2-frozen',
+      });
+      const wrongQueueJob = await queue.add('facts-absorb-v2', data, {
+        queue: 'default',
+      });
+      const exactJob = await queue.add('facts-absorb-v2', data, {
+        queue: 'facts-provenance-v2-frozen',
+      });
+      testJobIds.push(wrongIdJob.id, wrongQueueJob.id, exactJob.id);
+      process.env.GBRAIN_FACTS_V2_PILOT_JOB_ID = String(exactJob.id);
+
+      const handler = await captureFactsAbsorbHandler();
+
+      const wrongId = await handler({
+        id: wrongIdJob.id,
+        name: 'facts-absorb-v2',
+        data,
+      });
+      expect(wrongId.skipped).toBe('extraction_disabled');
+
+      const wrongQueue = await handler({
+        id: wrongQueueJob.id,
+        name: 'facts-absorb-v2',
+        data,
+      });
+      expect(wrongQueue.skipped).toBe('extraction_disabled');
+
+      const exactPilot = await handler({
+        id: exactJob.id,
+        name: 'facts-absorb-v2',
+        data,
+      });
+      expect(exactPilot.mode).toBe('inline');
+      expect(exactPilot.inserted).toBe(1);
+      expect(exactPilot.skipped).toBeUndefined();
+      expect(readFileSync(filePath, 'utf-8')).toContain('## Facts');
+    } finally {
+      delete process.env.GBRAIN_FACTS_V2_PILOT_JOB_ID;
+      for (const id of testJobIds) {
+        await engine.executeRaw(`DELETE FROM minion_jobs WHERE id = $1`, [id]);
+      }
+      await engine.setConfig('facts.extraction_enabled', 'true');
+      await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('a real worker completes v2 while leaving a legacy facts-absorb row byte-for-byte untouched', async () => {
