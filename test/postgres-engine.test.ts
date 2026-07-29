@@ -31,6 +31,13 @@ const SRC = readFileSync(
 );
 
 describe('postgres-engine / search path timeout isolation', () => {
+  test('searchKeyword final projection preserves origin_profile', () => {
+    const fn = extractMethod(SRC, 'searchKeyword');
+    expect(fn).toMatch(
+      /SELECT\s+slug,\s*page_id,\s*title,\s*type,\s*source_id,\s*origin_profile,\s*effective_date/,
+    );
+  });
+
   test('no bare `SET statement_timeout` statement survives', () => {
     // Strip comments so the commentary mentioning the anti-pattern does
     // not trigger a false positive. Block-comment + line-comment strip.

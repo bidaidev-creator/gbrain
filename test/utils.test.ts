@@ -183,4 +183,14 @@ describe('rowToSearchResult', () => {
     expect(typeof r.score).toBe('number');
     expect(r.score).toBe(0.95);
   });
+
+  test('maps persisted origin profile without inventing absent attribution', () => {
+    const base = {
+      slug: 'test', page_id: 1, title: 'Test', type: 'concept',
+      chunk_text: 'text', chunk_source: 'compiled_truth', score: 1, stale: false,
+    };
+    expect(rowToSearchResult({ ...base, origin_profile: 'patrick' }).origin_profile).toBe('patrick');
+    expect(rowToSearchResult({ ...base, origin_profile: null }).origin_profile).toBeNull();
+    expect('origin_profile' in rowToSearchResult(base)).toBe(false);
+  });
 });

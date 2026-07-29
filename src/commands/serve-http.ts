@@ -27,6 +27,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import { operations, OperationError } from '../core/operations.ts';
 import type { OperationContext, AuthInfo } from '../core/operations.ts';
 import { GBrainOAuthProvider, validateTokenEndpointAuthMethod } from '../core/oauth-provider.ts';
+import { normalizeOriginProfile, resolveLocalOriginProfile } from '../core/origin-profile.ts';
 import type { SqlQuery } from '../core/oauth-provider.ts';
 import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput } from '../core/scope.ts';
 import { summarizeMcpParams, dispatchToolCall } from '../mcp/dispatch.ts';
@@ -1438,7 +1439,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       //     and other malformed inputs
       // normalizeScopesInput handles all four valid shapes (string, string[],
       // missing, empty) and rejects the rest with a structured 400.
-      const { name, tokenTtl, grantTypes, redirectUris, tokenEndpointAuthMethod } = req.body;
+      const { name, tokenTtl, grantTypes, redirectUris, tokenEndpointAuthMethod, originProfile } = req.body;
       const rawScopes = (req.body as Record<string, unknown>).scopes ?? (req.body as Record<string, unknown>).scope;
       if (!name) { res.status(400).json({ error: 'Name required' }); return; }
       let scopeString: string;
@@ -1470,8 +1471,19 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
         });
         return;
       }
+      const normalizedOriginProfile = originProfile === undefined || originProfile === null || originProfile === ''
+        ? resolveLocalOriginProfile()
+        : normalizeOriginProfile(originProfile);
+      if (!normalizedOriginProfile) {
+        res.status(400).json({
+          error: 'invalid_origin_profile',
+          message: 'originProfile is required and must be a stable profile identifier',
+        });
+        return;
+      }
       const result = await oauthProvider.registerClientManual(
         name, grants, scopeString, uris, 'default', undefined, validatedAuthMethod,
+        undefined, normalizedOriginProfile,
       );
       // Set per-client TTL if specified
       if (tokenTtl && Number(tokenTtl) > 0) {

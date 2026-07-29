@@ -203,7 +203,10 @@ describe('runFactsBackstop — mode: queue', () => {
   test('default mode is queue; returns enqueued: true', async () => {
     markShortLivedCliProcess();
     chatStub([{ fact: 'queue-default-1', kind: 'event', notability: 'high', entity: 'people/queue-test' }]);
-    const r = await runFactsBackstop(meetingPage(), makeCtx());  // no mode → default 'queue'
+    const r = await runFactsBackstop(
+      meetingPage(),
+      makeCtx({ originProfile: 'patrick' }),
+    );  // no mode → default 'queue'
     expect(r.mode).toBe('queue');
     if (r.mode === 'queue') {
       expect(r.enqueued).toBe(true);
@@ -212,10 +215,11 @@ describe('runFactsBackstop — mode: queue', () => {
     const jobs = await engine.executeRaw<{
       data: Record<string, unknown>;
       idempotency_key: string | null;
+      origin_profile: string | null;
       queue: string;
       timeout_ms: number | null;
     }>(
-      `SELECT data, idempotency_key, queue, timeout_ms
+      `SELECT data, idempotency_key, origin_profile, queue, timeout_ms
          FROM minion_jobs
         WHERE name = 'facts-absorb-v2'
         ORDER BY id DESC
@@ -228,7 +232,34 @@ describe('runFactsBackstop — mode: queue', () => {
     expect(jobs[0]?.data.provenanceVersion).toBe(2);
     expect(jobs[0]!.data.compiledTruthSha256).toMatch(/^[a-f0-9]{64}$/);
     expect(jobs[0]!.data.canonicalFileSha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(jobs[0]?.idempotency_key).toStartWith('facts-absorb:v2:');
+    expect(jobs[0]?.data.originProfile).toBeUndefined();
+    expect(jobs[0]?.origin_profile).toBe('patrick');
+    expect(jobs[0]?.idempotency_key).toStartWith('facts-absorb:v2:default:origin:known:patrick:');
+  });
+
+  test('known profile named unknown cannot coalesce with missing profile identity', async () => {
+    markShortLivedCliProcess();
+    const page = meetingPage();
+    chatStub([{ fact: 'queue-origin-sentinel', kind: 'event', notability: 'high', entity: 'people/queue-test' }]);
+    await runFactsBackstop(page, makeCtx({ originProfile: undefined }));
+    await runFactsBackstop(page, makeCtx({ originProfile: 'unknown' }));
+
+    const jobs = await engine.executeRaw<{ idempotency_key: string }>(
+      `SELECT idempotency_key
+         FROM minion_jobs
+        WHERE name = 'facts-absorb-v2'
+          AND idempotency_key LIKE 'facts-absorb:v2:default:%'
+        ORDER BY id DESC
+        LIMIT 2`,
+      [],
+    );
+    expect(jobs.map((job) => job.idempotency_key)).toContainEqual(
+      expect.stringContaining(':origin:none:'),
+    );
+    expect(jobs.map((job) => job.idempotency_key)).toContainEqual(
+      expect.stringContaining(':origin:known:unknown:'),
+    );
+    expect(new Set(jobs.map((job) => job.idempotency_key)).size).toBe(2);
   });
 
   test('explicit mode=queue returns immediately with enqueued: true', async () => {

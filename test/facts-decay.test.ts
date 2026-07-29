@@ -15,7 +15,7 @@ function makeFact(overrides: Partial<FactRow> = {}): FactRow {
     visibility: 'private', notability: 'medium', context: null,
     valid_from: new Date(), valid_until: null, expired_at: null,
     superseded_by: null, consolidated_at: null, consolidated_into: null,
-    source: 'test', source_session: null, confidence: 1.0,
+    source: 'test', source_session: null, origin_profile: null, confidence: 1.0,
     embedding: null, embedded_at: null, created_at: new Date(),
     ...overrides,
   };

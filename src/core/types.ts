@@ -158,6 +158,8 @@ export interface Page {
   ingested_via?: string | null;
   /** Server-stamped first-write audit timestamp; CV12 COALESCE-preserved across edits. */
   ingested_at?: Date | null;
+  /** Immutable profile that first created the page. NULL on legacy rows. */
+  origin_profile?: string | null;
   /**
    * v0.40.3.0 (renumbered from v0.40.3.0 v81 to v90 on master merge):
    * which contextual retrieval tier the page was last embedded under. One
@@ -284,6 +286,8 @@ export interface PageInput {
    * NULL on historical rows that pre-date v0.38.
    */
   ingested_at?: Date | null;
+  /** Server-derived first-writer profile. Conflict updates preserve the existing value. */
+  origin_profile?: string | null;
 }
 
 export interface PageFilters {
@@ -714,6 +718,8 @@ export interface SearchResult {
    * 'default' for pre-v0.17 rows that lacked the column.
    */
   source_id?: string;
+  /** Immutable profile that initially supplied the matched page. */
+  origin_profile?: string | null;
   /**
    * v0.34 — page-level effective_date (and its source) carried through from
    * the pages join. Format: YYYY-MM-DD (ISO date-only). Consumers (currently

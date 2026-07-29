@@ -30,6 +30,7 @@ function fact(entity_slug: string | null, id = 0): FactRow {
     consolidated_into: null,
     source: 'test',
     source_session: null,
+    origin_profile: null,
     confidence: 0.5,
     embedding: null,
     embedded_at: null,

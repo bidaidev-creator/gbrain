@@ -84,6 +84,8 @@ export interface ParsedFact {
   validUntil?: string;
   source?: string;
   context?: string;
+  /** Immutable profile provenance; absent on legacy fence rows. */
+  originProfile?: string;
   active: boolean;        // false when claim was wrapped in `~~ ~~`
   /**
    * v0.32.2 strikethrough semantics. Both are mutually exclusive with `active=true`.
@@ -186,6 +188,7 @@ export function parseFactsFence(body: string): FactsFenceParseResult {
   const lines = inner.split('\n');
   const facts: ParsedFact[] = [];
   let sawHeader = false;
+  let headerCells: string[] = [];
   const seenRowNums = new Set<number>();
 
   for (let i = 0; i < lines.length; i++) {
@@ -199,6 +202,7 @@ export function parseFactsFence(body: string): FactsFenceParseResult {
       const lower = cells.map(c => c.toLowerCase());
       if (lower.includes('claim') && lower.includes('kind')) {
         sawHeader = true;
+        headerCells = lower;
         continue;
       }
       warnings.push(`FACTS_TABLE_MALFORMED: row before header: "${line.trim()}"`);
@@ -225,11 +229,15 @@ export function parseFactsFence(body: string): FactsFenceParseResult {
       validFromRaw, validUntilRaw,
       sourceRaw,
       contextRaw = '',
-      claimMetricRaw = '',
-      claimValueRaw = '',
-      claimUnitRaw = '',
-      claimPeriodRaw = '',
     ] = cells;
+    const headerCell = (name: string): string => {
+      const index = headerCells.indexOf(name);
+      return index >= 0 ? (cells[index] ?? '') : '';
+    };
+    const claimMetricRaw = headerCell('claim_metric');
+    const claimValueRaw = headerCell('claim_value');
+    const claimUnitRaw = headerCell('claim_unit');
+    const claimPeriodRaw = headerCell('claim_period');
 
     const rowNum = parseInt(rowNumStr, 10);
     if (!Number.isFinite(rowNum) || rowNum <= 0) {
@@ -271,6 +279,7 @@ export function parseFactsFence(body: string): FactsFenceParseResult {
     const supersededBy = parseSupersededByFromContext(context);
     const forgotten    = parseForgottenFromContext(context);
 
+
     facts.push({
       rowNum,
       claim: claimText,
@@ -282,6 +291,7 @@ export function parseFactsFence(body: string): FactsFenceParseResult {
       validUntil: parseStringCell(validUntilRaw),
       source:     parseStringCell(sourceRaw),
       context,
+      originProfile: parseStringCell(headerCell('origin_profile')),
       active: !struck,
       supersededBy,
       forgotten: struck ? forgotten : false,
@@ -327,18 +337,23 @@ export function renderFactsTable(facts: ParsedFact[]): string {
     f.claimUnit   !== undefined ||
     f.claimPeriod !== undefined,
   );
-  const header = anyTyped
-    ? `| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context | claim_metric | claim_value | claim_unit | claim_period |`
-    : `| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |`;
-  const separator = anyTyped
-    ? `|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|--------------|-------------|------------|--------------|`
-    : `|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|`;
+  const anyOrigin = facts.some(f => f.originProfile !== undefined);
+  const typedHeader = anyTyped ? ` claim_metric | claim_value | claim_unit | claim_period |` : '';
+  const originHeader = anyOrigin ? ` origin_profile |` : '';
+  const header = `| # | claim | kind | confidence | visibility | notability | valid_from | valid_until | source | context |${typedHeader}${originHeader}`;
+  const typedSeparator = anyTyped ? `--------------|-------------|------------|--------------|` : '';
+  const originSeparator = anyOrigin ? `----------------|` : '';
+  const separator = `|---|-------|------|------------|------------|------------|------------|-------------|--------|---------|${typedSeparator}${originSeparator}`;
   const rows = facts.map(f => {
     const claimCell = f.active ? f.claim : `~~${f.claim}~~`;
     const base = `| ${f.rowNum} | ${escapeFenceCell(claimCell)} | ${f.kind} | ${formatConfidence(f.confidence)} | ${f.visibility} | ${f.notability} | ${escapeFenceCell(f.validFrom ?? '')} | ${escapeFenceCell(f.validUntil ?? '')} | ${escapeFenceCell(f.source ?? '')} | ${escapeFenceCell(f.context ?? '')} |`;
-    if (!anyTyped) return base;
-    const valueCell = f.claimValue === undefined ? '' : String(f.claimValue);
-    return `${base} ${escapeFenceCell(f.claimMetric ?? '')} | ${escapeFenceCell(valueCell)} | ${escapeFenceCell(f.claimUnit ?? '')} | ${escapeFenceCell(f.claimPeriod ?? '')} |`;
+    let row = base;
+    if (anyTyped) {
+      const valueCell = f.claimValue === undefined ? '' : String(f.claimValue);
+      row = `${row} ${escapeFenceCell(f.claimMetric ?? '')} | ${escapeFenceCell(valueCell)} | ${escapeFenceCell(f.claimUnit ?? '')} | ${escapeFenceCell(f.claimPeriod ?? '')} |`;
+    }
+    if (anyOrigin) row = `${row} ${escapeFenceCell(f.originProfile ?? '')} |`;
+    return row;
   });
   const inner = ['', header, separator, ...rows, ''].join('\n');
   return `${FACTS_FENCE_BEGIN}${inner}${FACTS_FENCE_END}`;
@@ -377,6 +392,7 @@ export function upsertFactRow(
       validUntil: newRow.validUntil,
       source: newRow.source,
       context: newRow.context,
+      originProfile: newRow.originProfile,
       active: newRow.active ?? true,
       // v0.35.4 — typed-claim pass-through. When undefined the renderer
       // stays at the 10-cell shape so unrelated edits don't widen the

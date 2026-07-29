@@ -279,6 +279,8 @@ export async function importFromContent(
     source_kind?: string | null;
     source_uri?: string | null;
     ingested_via?: string | null;
+    /** Trusted first-writer profile, derived outside the operation argument surface. */
+    originProfile?: string;
     /**
      * v0.42 (#1699 trust boundary). When `true` (untrusted caller — remote MCP
      * put_page), gate-owned frontmatter markers (`quarantine`, `content_flag`,
@@ -543,6 +545,7 @@ export async function importFromContent(
     QUARANTINE_KEY,
     CONTENT_FLAG_KEY,
     EMBED_SKIP_KEY,
+    'origin_profile',
   ];
   const stableFrontmatter: Record<string, unknown> = { ...parsed.frontmatter };
   for (const k of HASH_EPHEMERAL_FRONTMATTER_KEYS) {
@@ -570,6 +573,17 @@ export async function importFromContent(
   };
 
   const existing = await engine.getPage(slug, sourceId ? { sourceId } : undefined);
+  // Only a genuinely new page may acquire the authenticated caller's origin.
+  // An existing legacy page with NULL origin must stay unknown forever unless
+  // a separate evidence-backed backfill explicitly attributes it.
+  const effectiveOriginProfile = existing === null
+    ? opts.originProfile
+    : existing.origin_profile ?? undefined;
+  if (effectiveOriginProfile) {
+    parsed.frontmatter.origin_profile = effectiveOriginProfile;
+  } else {
+    delete parsed.frontmatter.origin_profile;
+  }
   if (existing?.content_hash === hash && !opts.forceRechunk) {
     return { slug, status: 'skipped', chunks: 0, parsedPage };
   }
@@ -781,6 +795,9 @@ export async function importFromContent(
       // code can resolve frontmatter-fallback slugs back to their files.
       chunker_version: MARKDOWN_CHUNKER_VERSION,
       source_path: opts.sourcePath ?? null,
+      // Immutable profile provenance is already trust-resolved by the caller.
+      // Engine conflict handling preserves the existing first-writer value.
+      origin_profile: effectiveOriginProfile ?? null,
       // v0.39.3.0 provenance write-through (WARN-8). Engine layer applies
       // COALESCE-preserve UPDATE so omitting these on a later put_page
       // doesn't erase the original ingestion's audit trail.

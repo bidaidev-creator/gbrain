@@ -273,6 +273,8 @@ export interface AuthInfo {
    * on every request — see PR #586 review note D14=B).
    */
   clientName?: string;
+  /** Trusted profile identity from server-owned OAuth client metadata. */
+  originProfile?: string;
   scopes: string[];
   expiresAt?: number;
   /**
@@ -318,6 +320,12 @@ export interface OperationContext {
    * per-operation scope enforcement.
    */
   auth?: AuthInfo;
+  /**
+   * Trusted profile identity for durable provenance. HTTP derives this from
+   * OAuth client metadata; local CLI derives it from operator-controlled env.
+   * It is never accepted as an MCP operation argument.
+   */
+  originProfile?: string;
   /**
    * True when the caller is remote/untrusted (MCP over stdio/HTTP, or any agent-facing entry point).
    * False for local CLI invocations by the owner of the machine.
@@ -868,7 +876,15 @@ const put_page: Operation = {
       source_kind: provenanceKind,
       source_uri: provenanceUri,
       ingested_via: provenanceVia,
+      originProfile: ctx.originProfile,
     });
+
+    // Re-read the authoritative row after UPSERT. The database preserves the
+    // first writer's profile, so this is the only identity safe to expose,
+    // mirror into canonical Markdown, or pass to asynchronous children.
+    const savedPage = result.status === 'error'
+      ? null
+      : await ctx.engine.getPage(result.slug, ctx.sourceId ? { sourceId: ctx.sourceId } : undefined);
 
     // v0.39 T13 — auto-prompt on first unknown-type write.
     //
@@ -930,6 +946,7 @@ const put_page: Operation = {
           ingested_via: provenanceVia,
           ingested_at: new Date().toISOString(),
           source_kind: provenanceVia,
+          ...(savedPage?.origin_profile ? { origin_profile: savedPage.origin_profile } : {}),
         },
         logger: ctx.logger,
       });
@@ -1032,6 +1049,7 @@ const put_page: Operation = {
           engine: ctx.engine,
           sourceId: ctx.sourceId ?? 'default',
           sessionId: (ctx as { source_session?: string }).source_session ?? null,
+          originProfile: savedPage?.origin_profile ?? undefined,
           source: 'mcp:put_page',
           mode: 'queue',
         },
@@ -1105,6 +1123,7 @@ const put_page: Operation = {
       slug: result.slug,
       status: result.status === 'imported' ? 'created_or_updated' : result.status,
       chunks: result.chunks,
+      origin_profile: savedPage?.origin_profile ?? null,
       ...(autoLinks ? { auto_links: autoLinks } : {}),
       ...(autoTimeline ? { auto_timeline: autoTimeline } : {}),
       ...(writerLint ? { writer_lint: writerLint } : {}),
@@ -3725,7 +3744,7 @@ const whoami: Operation = {
     // of `ctx.remote === false`. Empty scopes array forces clients to
     // special-case `transport: 'local'` explicitly.
     if (ctx.remote === false) {
-      return { transport: 'local', scopes: [] };
+      return { transport: 'local', origin_profile: ctx.originProfile ?? null, scopes: [] };
     }
     if (!ctx.auth) {
       throw new OperationError(
@@ -3744,6 +3763,7 @@ const whoami: Operation = {
         transport: 'oauth',
         client_id: ctx.auth.clientId,
         client_name: ctx.auth.clientName ?? ctx.auth.clientId,
+        origin_profile: ctx.auth.originProfile ?? null,
         scopes: ctx.auth.scopes,
         expires_at: ctx.auth.expiresAt ?? null,
       };
@@ -3751,6 +3771,7 @@ const whoami: Operation = {
     return {
       transport: 'legacy',
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
+      origin_profile: ctx.auth.originProfile ?? null,
       scopes: ctx.auth.scopes,
       expires_at: null,
     };
@@ -3953,6 +3974,7 @@ const extract_facts: Operation = {
       engine: ctx.engine,
       sourceId,
       sessionId: typeof p.session_id === 'string' ? p.session_id : null,
+      originProfile: ctx.originProfile,
       entityHints: Array.isArray(p.entity_hints) ? (p.entity_hints as string[]) : undefined,
       source: 'mcp:extract_facts',
       visibility,
@@ -4072,6 +4094,7 @@ const recall: Operation = {
         consolidated_into: r.consolidated_into,
         source: r.source,
         source_session: r.source_session,
+        origin_profile: r.origin_profile,
         confidence: r.confidence,
         created_at: r.created_at.toISOString(),
       })),

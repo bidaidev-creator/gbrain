@@ -805,6 +805,7 @@ export function parseOpArgs(op: Operation, args: string[]): Record<string, unkno
 }
 
 async function makeContext(engine: BrainEngine, params: Record<string, unknown>): Promise<OperationContext> {
+  const { resolveLocalOriginProfile } = await import('./core/origin-profile.ts');
   // v0.31.8 (D11): resolve sourceId via the canonical 6-tier chain. Honors
   // --source / GBRAIN_SOURCE / .gbrain-source / path-match / brain default /
   // 'default'. Wrapped in try/catch so a doctor / single-source brain that
@@ -830,6 +831,7 @@ async function makeContext(engine: BrainEngine, params: Record<string, unknown>)
     // Local CLI invocation — the user owns the machine; do not apply remote-caller
     // confinement (e.g., cwd-locked file_upload).
     remote: false,
+    originProfile: resolveLocalOriginProfile(),
     cliOpts: getCliOptions(),
     // v0.34 D4: sourceId is REQUIRED at the type level. Fall back to 'default'
     // when resolveSourceId returned undefined (fresh pre-init brain, no sources

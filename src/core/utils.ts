@@ -110,6 +110,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
   const sourceUri = row.source_uri === undefined ? undefined : (row.source_uri as string | null);
   const ingestedVia = row.ingested_via === undefined ? undefined : (row.ingested_via as string | null);
   const ingestedAt = readOptionalDate(row.ingested_at);
+  const originProfile = row.origin_profile === undefined ? undefined : (row.origin_profile as string | null);
   return {
     id: row.id as number,
     slug: row.slug as string,
@@ -135,6 +136,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
     ...(sourceUri !== undefined && { source_uri: sourceUri }),
     ...(ingestedVia !== undefined && { ingested_via: ingestedVia }),
     ...(ingestedAt !== undefined && { ingested_at: ingestedAt }),
+    ...(originProfile !== undefined && { origin_profile: originProfile }),
     // v0.31.12: propagate source_id so downstream callers (embed, reconcile-links)
     // can thread it through getChunks / upsertChunks without defaulting to 'default'.
     // v0.32.8: Page.source_id is required. Every SELECT feeding rowToPage now
@@ -352,6 +354,9 @@ export function rowToSearchResult(row: Record<string, unknown>): SearchResult {
   // is shared by both paths.
   if (typeof row.source_id === 'string') {
     result.source_id = row.source_id;
+  }
+  if ('origin_profile' in row) {
+    result.origin_profile = typeof row.origin_profile === 'string' ? row.origin_profile : null;
   }
   // v0.34: effective_date / effective_date_source carried through from the
   // pages join. Same three-state read as readOptionalDate elsewhere: the

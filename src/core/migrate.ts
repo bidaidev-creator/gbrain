@@ -5671,6 +5671,70 @@ export const MIGRATIONS: Migration[] = [
 `);
     },
   },
+  {
+    version: 125,
+    name: 'immutable_origin_profile_provenance',
+    sql: `
+      ALTER TABLE pages ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE facts ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE minion_jobs ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_pages_origin_profile
+        ON pages(origin_profile) WHERE origin_profile IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_facts_origin_profile
+        ON facts(origin_profile) WHERE origin_profile IS NOT NULL;
+
+      CREATE OR REPLACE FUNCTION preserve_page_origin_profile_fn()
+      RETURNS trigger
+      SET search_path = pg_catalog, public
+      AS $fn$
+      BEGIN
+        IF NEW.origin_profile IS DISTINCT FROM OLD.origin_profile THEN
+          NEW.origin_profile := OLD.origin_profile;
+        END IF;
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS pages_preserve_origin_profile ON pages;
+      CREATE TRIGGER pages_preserve_origin_profile
+        BEFORE UPDATE OF origin_profile ON pages
+        FOR EACH ROW EXECUTE FUNCTION preserve_page_origin_profile_fn();
+
+      CREATE OR REPLACE FUNCTION inherit_fact_origin_profile_fn()
+      RETURNS trigger
+      SET search_path = pg_catalog, public
+      AS $fn$
+      DECLARE
+        page_origin_profile TEXT;
+      BEGIN
+        IF TG_OP = 'UPDATE' THEN
+          NEW.origin_profile := OLD.origin_profile;
+        ELSIF NEW.source_markdown_slug IS NOT NULL THEN
+          SELECT p.origin_profile INTO page_origin_profile
+            FROM pages p
+           WHERE p.source_id = NEW.source_id
+             AND p.slug = NEW.source_markdown_slug
+           LIMIT 1;
+          IF FOUND THEN
+            NEW.origin_profile := page_origin_profile;
+          END IF;
+        END IF;
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS facts_inherit_origin_profile ON facts;
+      CREATE TRIGGER facts_inherit_origin_profile
+        BEFORE INSERT OR UPDATE OF source_markdown_slug, origin_profile ON facts
+        FOR EACH ROW EXECUTE FUNCTION inherit_fact_origin_profile_fn();
+
+      -- Deliberately do not backfill historical facts here. Existing NULL means
+      -- unknown and must remain unknown unless trustworthy external evidence is
+      -- applied by a separate, explicit backfill procedure.
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

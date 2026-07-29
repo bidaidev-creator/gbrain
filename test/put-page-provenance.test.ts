@@ -72,6 +72,7 @@ beforeEach(async () => {
   // Wipe pages so each test starts from a known empty state. We use
   // executeRaw rather than a TRUNCATE-by-name sweep because this file
   // only touches one table.
+  await engine.executeRaw('DELETE FROM facts', []);
   await engine.executeRaw('DELETE FROM pages', []);
 });
 
@@ -111,6 +112,226 @@ async function readProvenance(slug: string): Promise<{
     ingested_at: r?.ingested_at ? new Date(r.ingested_at as string) : null,
   };
 }
+
+async function readOrigin(slug: string): Promise<{
+  origin_profile: string | null;
+  frontmatter_origin_profile: string | null;
+}> {
+  const rows = await engine.executeRaw<{
+    origin_profile: string | null;
+    frontmatter_origin_profile: string | null;
+  }>(
+    `SELECT origin_profile,
+            frontmatter->>'origin_profile' AS frontmatter_origin_profile
+       FROM pages
+      WHERE source_id = 'default' AND slug = $1`,
+    [slug],
+  );
+  return rows[0] ?? { origin_profile: null, frontmatter_origin_profile: null };
+}
+
+describe('put_page provenance — immutable origin profile', () => {
+  test('remote authenticated profile overrides spoofed page frontmatter', async () => {
+    const ctx = makeCtx({ remote: true, originProfile: 'patrick' });
+    const result = await putPageOp.handler(ctx, {
+      slug: 'wiki/profile-origin-spoof',
+      content: '---\ntype: note\ntitle: Profile Origin\norigin_profile: default\n---\n\nbody',
+    }) as Record<string, unknown>;
+
+    expect(await readOrigin('wiki/profile-origin-spoof')).toEqual({
+      origin_profile: 'patrick',
+      frontmatter_origin_profile: 'patrick',
+    });
+    expect(result.origin_profile).toBe('patrick');
+  });
+
+  test('first writer remains the origin after another profile edits the page', async () => {
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'patrick' }), {
+      slug: 'wiki/profile-origin-immutable',
+      content: '---\ntype: note\ntitle: V1\n---\n\nwritten by Patrick',
+    });
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'default' }), {
+      slug: 'wiki/profile-origin-immutable',
+      content: '---\ntype: note\ntitle: V2\n---\n\nedited by default',
+    });
+
+    expect(await readOrigin('wiki/profile-origin-immutable')).toEqual({
+      origin_profile: 'patrick',
+      frontmatter_origin_profile: 'patrick',
+    });
+  });
+
+  test('an existing historical page stays unknown after an authenticated edit', async () => {
+    await engine.putPage('wiki/profile-origin-historical-unknown', {
+      type: 'note',
+      title: 'Historical Unknown',
+      compiled_truth: 'legacy body',
+      timeline: '',
+      frontmatter: {},
+    });
+
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'patrick' }), {
+      slug: 'wiki/profile-origin-historical-unknown',
+      content: '---\ntype: note\ntitle: Historical Unknown\n---\n\nedited body',
+    });
+
+    expect((await readOrigin('wiki/profile-origin-historical-unknown')).origin_profile).toBeNull();
+    expect((await readOrigin('wiki/profile-origin-historical-unknown')).frontmatter_origin_profile).toBeNull();
+  });
+
+  test('database updates cannot rewrite an established page origin', async () => {
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'patrick' }), {
+      slug: 'wiki/profile-origin-db-immutable',
+      content: '---\ntype: note\ntitle: DB Immutable\n---\n\noriginal',
+    });
+
+    await engine.executeRaw(
+      `UPDATE pages SET origin_profile = 'default'
+        WHERE source_id = 'default' AND slug = 'wiki/profile-origin-db-immutable'`,
+      [],
+    );
+    expect((await readOrigin('wiki/profile-origin-db-immutable')).origin_profile).toBe('patrick');
+  });
+
+  test('database updates cannot claim a historical unknown page origin', async () => {
+    await engine.putPage('wiki/profile-origin-db-unknown', {
+      type: 'note',
+      title: 'DB Unknown',
+      compiled_truth: 'historical',
+      timeline: '',
+      frontmatter: {},
+    });
+    await engine.executeRaw(
+      `UPDATE pages SET origin_profile = 'patrick'
+        WHERE source_id = 'default' AND slug = 'wiki/profile-origin-db-unknown'`,
+      [],
+    );
+    expect((await readOrigin('wiki/profile-origin-db-unknown')).origin_profile).toBeNull();
+  });
+
+  test('page-derived facts inherit the immutable page origin in the database', async () => {
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'patrick' }), {
+      slug: 'wiki/profile-origin-fact',
+      content: '---\ntype: note\ntitle: Fact Origin\n---\n\nPatrick supplied this information.',
+    });
+    await engine.executeRaw(
+      `INSERT INTO facts (
+         source_id, entity_slug, fact, kind, visibility, source,
+         source_markdown_slug, origin_profile, valid_from
+       ) VALUES ('default', 'people/patrick-example', 'origin inheritance probe',
+                 'fact', 'private', 'test', 'wiki/profile-origin-fact', 'default', now())`,
+      [],
+    );
+    const rows = await engine.executeRaw<{ origin_profile: string | null }>(
+      `SELECT origin_profile FROM facts WHERE fact = 'origin inheritance probe'`,
+      [],
+    );
+    expect(rows[0]?.origin_profile).toBe('patrick');
+
+    await engine.executeRaw(
+      `UPDATE facts SET origin_profile = 'default'
+        WHERE fact = 'origin inheritance probe'`,
+      [],
+    );
+    const afterUpdate = await engine.executeRaw<{ origin_profile: string | null }>(
+      `SELECT origin_profile FROM facts WHERE fact = 'origin inheritance probe'`,
+      [],
+    );
+    expect(afterUpdate[0]?.origin_profile).toBe('patrick');
+
+    await engine.executeRaw(
+      `INSERT INTO facts (
+         source_id, entity_slug, fact, kind, visibility, source, valid_from
+       ) VALUES ('default', 'people/patrick-example', 'historical unknown fact probe',
+                 'fact', 'private', 'test', now())`,
+      [],
+    );
+    await engine.executeRaw(
+      `UPDATE facts SET source_markdown_slug = 'wiki/profile-origin-fact'
+        WHERE fact = 'historical unknown fact probe'`,
+      [],
+    );
+    const historical = await engine.executeRaw<{ origin_profile: string | null }>(
+      `SELECT origin_profile FROM facts WHERE fact = 'historical unknown fact probe'`,
+      [],
+    );
+    expect(historical[0]?.origin_profile).toBeNull();
+  });
+
+  test('fact keeps trusted fence origin when its new Markdown stub has no pages row yet', async () => {
+    await engine.executeRaw(
+      `INSERT INTO facts (
+         source_id, entity_slug, fact, kind, visibility, source,
+         source_markdown_slug, origin_profile, valid_from
+       ) VALUES ('default', 'people/new-stub-example', 'stub origin probe',
+                 'fact', 'private', 'test', 'people/new-stub-example', 'patrick', now())`,
+      [],
+    );
+    const rows = await engine.executeRaw<{ origin_profile: string | null }>(
+      `SELECT origin_profile FROM facts
+        WHERE source_id = 'default' AND fact = 'stub origin probe'`,
+      [],
+    );
+    expect(rows[0]?.origin_profile).toBe('patrick');
+  });
+
+  test('fact trigger distinguishes an unknown matching page from no matching page', async () => {
+    await engine.putPage('wiki/profile-origin-null-page', {
+      type: 'note',
+      title: 'Unknown Origin Page',
+      compiled_truth: 'historical',
+      timeline: '',
+      frontmatter: {},
+    });
+    await engine.executeRaw(
+      `INSERT INTO facts (
+         source_id, entity_slug, fact, kind, visibility, source,
+         source_markdown_slug, origin_profile, valid_from
+       ) VALUES
+         ('default', 'people/null-page-example', 'matching null page probe',
+          'fact', 'private', 'test', 'wiki/profile-origin-null-page', 'patrick', now()),
+         ('default', 'people/missing-page-example', 'missing page null probe',
+          'fact', 'private', 'test', 'people/missing-page-example', NULL, now())`,
+      [],
+    );
+    const rows = await engine.executeRaw<{ fact: string; origin_profile: string | null }>(
+      `SELECT fact, origin_profile FROM facts
+        WHERE fact IN ('matching null page probe', 'missing page null probe')
+        ORDER BY fact`,
+      [],
+    );
+    expect(rows).toEqual([
+      { fact: 'matching null page probe', origin_profile: null },
+      { fact: 'missing page null probe', origin_profile: null },
+    ]);
+  });
+
+  test('keyword retrieval exposes the immutable page origin', async () => {
+    const slug = 'wiki/profile-origin-search';
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'patrick' }), {
+      slug,
+      content: '---\ntype: note\ntitle: Origin Search Sentinel\n---\n\npatrick provenance search sentinel',
+    });
+
+    const results = await engine.searchKeyword('patrick provenance search sentinel', {
+      sourceId: 'default',
+      limit: 5,
+    });
+    expect(results.find(result => result.slug === slug)?.origin_profile).toBe('patrick');
+
+    const titles = await engine.searchTitles('Origin Search Sentinel', {
+      sourceId: 'default',
+      limit: 5,
+    });
+    expect(titles.find(result => result.slug === slug)?.origin_profile).toBe('patrick');
+
+    const chunks = await engine.searchKeywordChunks('patrick provenance search sentinel', {
+      sourceId: 'default',
+      limit: 5,
+    });
+    expect(chunks.find(result => result.slug === slug)?.origin_profile).toBe('patrick');
+  });
+});
 
 describe('put_page provenance — trusted local caller (ctx.remote === false)', () => {
   test('client params honored: source_kind / source_uri / ingested_via populate DB', async () => {

@@ -1027,7 +1027,7 @@ export class PostgresEngine implements BrainEngine {
             : tx``;
       const deletedCondition = includeDeleted ? tx`` : tx`AND deleted_at IS NULL`;
       const rows = await tx`
-        SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, deleted_at,
+        SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, origin_profile, created_at, updated_at, deleted_at,
                source_kind, source_uri, ingested_via, ingested_at
         FROM pages
         WHERE slug = ${slug} ${sourceCondition} ${deletedCondition}
@@ -1097,17 +1097,22 @@ export class PostgresEngine implements BrainEngine {
     const sourceKind = page.source_kind ?? null;
     const sourceUri = page.source_uri ?? null;
     const ingestedVia = page.ingested_via ?? null;
+    const originProfile = page.origin_profile ?? null;
     const ingestedAt = (sourceKind || sourceUri || ingestedVia) ? new Date() : null;
     const rows = await sql`
-      INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at)
-      VALUES (${sourceId}, ${slug}, ${page.type}, ${pageKind}, ${page.title}, ${page.compiled_truth}, ${page.timeline || ''}, ${sql.json(frontmatter as Parameters<typeof sql.json>[0])}, ${hash}, now(), ${effectiveDate}, ${effectiveDateSource}, ${importFilename}, COALESCE(${chunkerVersion}::smallint, ${MARKDOWN_CHUNKER_VERSION}), ${sourcePath}, ${sourceKind}, ${sourceUri}, ${ingestedVia}, ${ingestedAt})
+      INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, origin_profile, source_kind, source_uri, ingested_via, ingested_at)
+      VALUES (${sourceId}, ${slug}, ${page.type}, ${pageKind}, ${page.title}, ${page.compiled_truth}, ${page.timeline || ''}, ${sql.json(frontmatter as Parameters<typeof sql.json>[0])}, ${hash}, now(), ${effectiveDate}, ${effectiveDateSource}, ${importFilename}, COALESCE(${chunkerVersion}::smallint, ${MARKDOWN_CHUNKER_VERSION}), ${sourcePath}, ${originProfile}, ${sourceKind}, ${sourceUri}, ${ingestedVia}, ${ingestedAt})
       ON CONFLICT (source_id, slug) DO UPDATE SET
         type = EXCLUDED.type,
         page_kind = EXCLUDED.page_kind,
         title = EXCLUDED.title,
         compiled_truth = EXCLUDED.compiled_truth,
         timeline = EXCLUDED.timeline,
-        frontmatter = EXCLUDED.frontmatter,
+        frontmatter = CASE
+          WHEN pages.origin_profile IS NULL
+            THEN EXCLUDED.frontmatter - 'origin_profile'
+          ELSE EXCLUDED.frontmatter || jsonb_build_object('origin_profile', pages.origin_profile)
+        END,
         content_hash = EXCLUDED.content_hash,
         updated_at = now(),
         effective_date        = COALESCE(EXCLUDED.effective_date,        pages.effective_date),
@@ -1115,11 +1120,12 @@ export class PostgresEngine implements BrainEngine {
         import_filename       = COALESCE(EXCLUDED.import_filename,       pages.import_filename),
         chunker_version       = COALESCE(EXCLUDED.chunker_version,       pages.chunker_version),
         source_path           = COALESCE(EXCLUDED.source_path,           pages.source_path),
+        origin_profile        = pages.origin_profile,
         source_kind           = COALESCE(EXCLUDED.source_kind,           pages.source_kind),
         source_uri            = COALESCE(EXCLUDED.source_uri,            pages.source_uri),
         ingested_via          = COALESCE(EXCLUDED.ingested_via,          pages.ingested_via),
         ingested_at           = COALESCE(EXCLUDED.ingested_at,           pages.ingested_at)
-      RETURNING id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, source_kind, source_uri, ingested_via, ingested_at
+      RETURNING id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, origin_profile, source_kind, source_uri, ingested_via, ingested_at
     `;
     return rowToPage(rows[0]);
   }
@@ -1767,7 +1773,7 @@ export class PostgresEngine implements BrainEngine {
     const rawQuery = `
       WITH ranked_chunks AS (
         SELECT
-          p.slug, p.id as page_id, p.title, p.type, p.source_id,
+          p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
           p.effective_date, p.effective_date_source,
           cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source,
           ts_rank(cc.search_vector, websearch_to_tsquery('${ftsLang}', $1)) * ${sourceFactorCase} AS score
@@ -1794,7 +1800,7 @@ export class PostgresEngine implements BrainEngine {
         LIMIT ${innerLimitParam}
       ),
       ${buildBestPerPagePoolCte('ranked_chunks')}
-      SELECT slug, page_id, title, type, source_id,
+      SELECT slug, page_id, title, type, source_id, origin_profile,
         effective_date, effective_date_source,
         chunk_id, chunk_index, chunk_text, chunk_source, score,
         false AS stale
@@ -1919,7 +1925,7 @@ export class PostgresEngine implements BrainEngine {
     // compiled_truth chunk still surface (unlike the keyword arm's filter).
     const rawQuery = `
       SELECT
-        p.slug, p.id as page_id, p.title, p.type, p.source_id,
+        p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
         p.effective_date, p.effective_date_source,
         COALESCE(rep.id, 0) as chunk_id,
         COALESCE(rep.chunk_index, 0) as chunk_index,
@@ -2065,7 +2071,7 @@ export class PostgresEngine implements BrainEngine {
 
     const rawQuery = `
       SELECT
-        p.slug, p.id as page_id, p.title, p.type, p.source_id,
+        p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
         p.effective_date, p.effective_date_source,
         cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source,
         ts_rank(cc.search_vector, websearch_to_tsquery('${ftsLang}', $1)) * ${sourceFactorCase} AS score,
@@ -2217,7 +2223,7 @@ export class PostgresEngine implements BrainEngine {
     const rawQuery = `
       WITH hnsw_candidates AS (
         SELECT
-          p.slug, p.id as page_id, p.title, p.type, p.source_id,
+          p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
           p.effective_date, p.effective_date_source,
           cc.id as chunk_id, cc.chunk_index, cc.chunk_text, cc.chunk_source,
           1 - (cc.${col} <=> ${castSql}) AS raw_score
@@ -2251,7 +2257,7 @@ export class PostgresEngine implements BrainEngine {
       -- pages. Shared builder keeps keyword + vector × postgres + pglite in lockstep.
       ${buildBestPerPagePoolCte('scored')}
       SELECT
-        slug, page_id, title, type, source_id,
+        slug, page_id, title, type, source_id, origin_profile,
         effective_date, effective_date_source,
         chunk_id, chunk_index, chunk_text, chunk_source,
         score,
@@ -4172,6 +4178,7 @@ export class PostgresEngine implements BrainEngine {
     const entitySlug = input.entity_slug ?? null;
     const context = input.context ?? null;
     const sourceSession = input.source_session ?? null;
+    const originProfile = input.origin_profile ?? null;
     const embedding = input.embedding ?? null;
     const embeddedAt = embedding ? new Date() : null;
     const embedLit = embedding ? toPgVectorLiteral(embedding) : null;
@@ -4195,12 +4202,12 @@ export class PostgresEngine implements BrainEngine {
         const ins = await tx<Array<{ id: number }>>`
           INSERT INTO facts (
             source_id, entity_slug, fact, kind, visibility, notability, context,
-            valid_from, valid_until, source, source_session, confidence,
+            valid_from, valid_until, source, source_session, origin_profile, confidence,
             embedding, embedded_at,
             claim_metric, claim_value, claim_unit, claim_period
           ) VALUES (
             ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
-            ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${confidence},
+            ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${originProfile}, ${confidence},
             ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
             ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}
           ) RETURNING id
@@ -4221,12 +4228,12 @@ export class PostgresEngine implements BrainEngine {
       const ins = await tx<Array<{ id: number }>>`
         INSERT INTO facts (
           source_id, entity_slug, fact, kind, visibility, notability, context,
-          valid_from, valid_until, source, source_session, confidence,
+          valid_from, valid_until, source, source_session, origin_profile, confidence,
           embedding, embedded_at,
           claim_metric, claim_value, claim_unit, claim_period
         ) VALUES (
           ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
-          ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${confidence},
+          ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${originProfile}, ${confidence},
           ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
           ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}
         ) RETURNING id
@@ -4350,6 +4357,7 @@ export class PostgresEngine implements BrainEngine {
         const entitySlug = input.entity_slug ?? null;
         const context = input.context ?? null;
         const sourceSession = input.source_session ?? null;
+        const originProfile = input.origin_profile ?? null;
         const embedding = input.embedding ?? null;
         const embeddedAt = embedding ? new Date() : null;
         const embedLit = embedding ? toPgVectorLiteral(embedding) : null;
@@ -4364,14 +4372,14 @@ export class PostgresEngine implements BrainEngine {
         const ins = await tx<Array<{ id: number }>>`
           INSERT INTO facts (
             source_id, entity_slug, fact, kind, visibility, notability, context,
-            valid_from, valid_until, source, source_session, confidence,
+            valid_from, valid_until, source, source_session, origin_profile, confidence,
             embedding, embedded_at,
             row_num, source_markdown_slug,
             claim_metric, claim_value, claim_unit, claim_period,
             event_type
           ) VALUES (
             ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
-            ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${confidence},
+            ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${originProfile}, ${confidence},
             ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
             ${input.row_num}, ${input.source_markdown_slug},
             ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod},
@@ -6426,6 +6434,7 @@ interface FactRowSqlShape {
   consolidated_into: number | bigint | null;
   source: string;
   source_session: string | null;
+  origin_profile: string | null;
   confidence: number | string;
   embedding: string | number[] | Float32Array | null;
   embedded_at: Date | null;
@@ -6465,6 +6474,7 @@ function rowToFactPg(row: FactRowSqlShape): FactRow {
     consolidated_into: row.consolidated_into == null ? null : Number(row.consolidated_into),
     source: row.source,
     source_session: row.source_session,
+    origin_profile: row.origin_profile ?? null,
     confidence: typeof row.confidence === 'string' ? parseFloat(row.confidence) : row.confidence,
     embedding,
     embedded_at: row.embedded_at,

@@ -66,7 +66,7 @@ interface FakeEngineConfig {
    * `permissions` JSONB column. Default permissions = {takes_holders: ['world']}
    * when unset, matching the migration v33 default.
    */
-  validTokens?: Map<string, { id: string; name: string; permissions?: { takes_holders?: string[] } }>;
+  validTokens?: Map<string, { id: string; name: string; permissions?: { takes_holders?: string[]; origin_profile?: string } }>;
   /** Tokens that are present but revoked (revoked_at IS NOT NULL — query returns empty). */
   revokedTokens?: Set<string>;
   /** If true, every SELECT throws (simulating DB outage). */
@@ -196,7 +196,11 @@ describe('http-transport: auth', () => {
 
   beforeAll(async () => {
     srv = await startTest({
-      validTokens: new Map([[hash(VALID_TOKEN), { id: 'tok-1', name: 'test' }]]),
+      validTokens: new Map([[hash(VALID_TOKEN), {
+        id: 'tok-1',
+        name: 'test',
+        permissions: { takes_holders: ['world'], origin_profile: 'patrick' },
+      }]]),
       revokedTokens: new Set([hash(REVOKED_TOKEN)]),
     });
   });
@@ -213,6 +217,19 @@ describe('http-transport: auth', () => {
     expect(body.result.tools).toBeArray();
     expect(body.result.tools.length).toBeGreaterThan(0);
     expect(body.jsonrpc).toBe('2.0');
+  });
+
+  test('1b. authenticated profile binding reaches whoami through HTTP dispatch', async () => {
+    const r = await fetch(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${VALID_TOKEN}`, 'Content-Type': 'application/json' },
+      body: rpc('tools/call', { name: 'whoami', arguments: {} }),
+    });
+    expect(r.status).toBe(200);
+    const body = await r.json();
+    const result = JSON.parse(body.result.content[0].text);
+    expect(result.transport).toBe('legacy');
+    expect(result.origin_profile).toBe('patrick');
   });
 
   test('2. missing Authorization header → 401', async () => {

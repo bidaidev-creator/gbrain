@@ -225,7 +225,7 @@ describe('client credentials', () => {
 describe('verifyAccessToken', () => {
   test('valid token returns auth info', async () => {
     const { clientId, clientSecret } = await provider.registerClientManual(
-      'verify-test', ['client_credentials'], 'read write',
+      'verify-test', ['client_credentials'], 'read write', [], 'default', undefined, undefined, undefined, 'patrick',
     );
     const tokens = await provider.exchangeClientCredentials(clientId, clientSecret!, 'read');
     const authInfo = await provider.verifyAccessToken(tokens.access_token);
@@ -233,6 +233,7 @@ describe('verifyAccessToken', () => {
     expect(authInfo.clientId).toBe(clientId);
     expect(authInfo.scopes).toContain('read');
     expect(authInfo.token).toBe(tokens.access_token);
+    expect((authInfo as CoreAuthInfo).originProfile).toBe('patrick');
   });
 
   test('expired token is rejected', async () => {

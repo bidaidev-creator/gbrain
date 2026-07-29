@@ -156,6 +156,29 @@ describe('v0.35.4 — facts fence typed-claim renderer', () => {
     expect(second.facts).toEqual(first.facts);
   });
 
+  test('origin profile survives canonical fence render and replay', () => {
+    const facts: ParsedFact[] = [{
+      rowNum: 1,
+      claim: 'Patrick supplied this fact',
+      kind: 'fact',
+      confidence: 1,
+      visibility: 'private',
+      notability: 'high',
+      source: 'meeting',
+      originProfile: 'patrick',
+      active: true,
+    }];
+
+    const rendered = renderFactsTable(facts);
+    expect(rendered).toContain('| origin_profile |');
+    const parsed = parseFactsFence(rendered).facts;
+    expect(parsed[0]?.originProfile).toBe('patrick');
+    expect(parsed[0]?.claimMetric).toBeUndefined();
+
+    const replay = extractFactsFromFenceText(parsed, 'people/patrick-example', 'default');
+    expect(replay[0]?.origin_profile).toBe('patrick');
+  });
+
   test('upsertFactRow threads typed fields when a new row carries them', () => {
     // Start from a fence with NO typed fields → 10-cell shape.
     const body = wrap(

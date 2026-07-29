@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
 import { buildSyncManifest, isSyncable, pathToSlug, pruneDir, isCodeFilePath } from '../src/core/sync.ts';
 import { buildAutoEmbedArgs, buildGitInvocation } from '../src/commands/sync.ts';
-import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -676,6 +676,15 @@ describe('sync auto-embed arguments', () => {
 
   test('keeps default-source sync embed arguments unchanged', () => {
     expect(buildAutoEmbedArgs(['people/alice'])).toEqual(['--slugs', 'people/alice']);
+  });
+});
+
+describe('sync facts provenance', () => {
+  test('queues facts jobs with the persisted page origin profile', () => {
+    const source = readFileSync(join(import.meta.dir, '..', 'src', 'commands', 'sync.ts'), 'utf8');
+    const callStart = source.indexOf('await runFactsBackstop(');
+    const backstopCall = source.slice(callStart, source.indexOf(');', callStart) + 2);
+    expect(backstopCall).toContain('originProfile: page.origin_profile ?? undefined');
   });
 });
 

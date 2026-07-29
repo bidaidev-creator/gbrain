@@ -29,11 +29,12 @@ function ctxWith(overrides: Partial<OperationContext>): OperationContext {
 describe('whoami op contract', () => {
   test('local transport (ctx.remote === false) returns empty scopes', async () => {
     const result = (await whoami.handler(
-      ctxWith({ remote: false }),
+      ctxWith({ remote: false, originProfile: 'default' }),
       {},
     )) as any;
     expect(result.transport).toBe('local');
     expect(result.scopes).toEqual([]);
+    expect(result.origin_profile).toBe('default');
   });
 
   test('local transport ignores ctx.auth even if a stale value leaked through', async () => {
@@ -62,6 +63,7 @@ describe('whoami op contract', () => {
       clientName: 'gstack-test',
       scopes: ['read', 'sources_admin'],
       expiresAt: 1234567890,
+      originProfile: 'patrick',
     };
     const result = (await whoami.handler(
       ctxWith({ remote: true, auth }),
@@ -72,6 +74,7 @@ describe('whoami op contract', () => {
     expect(result.client_name).toBe('gstack-test');
     expect(result.scopes).toEqual(['read', 'sources_admin']);
     expect(result.expires_at).toBe(1234567890);
+    expect(result.origin_profile).toBe('patrick');
   });
 
   test('legacy transport (token name as clientId, no gbrain_cl_ prefix)', async () => {
@@ -92,6 +95,7 @@ describe('whoami op contract', () => {
     expect(result.token_name).toBe('my-personal-token');
     expect(result.scopes).toEqual(['read', 'write', 'admin']);
     expect(result.expires_at).toBeNull();
+    expect(result.origin_profile).toBeNull();
   });
 
   // Q3: ambiguous transport — fail-closed. The footgun this guards against

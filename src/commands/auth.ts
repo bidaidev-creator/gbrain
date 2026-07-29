@@ -24,6 +24,7 @@ import { loadConfig, toEngineConfig } from '../core/config.ts';
 import { createEngine } from '../core/engine-factory.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { sqlQueryForEngine, executeRawJsonb, type SqlQuery } from '../core/sql-query.ts';
+import { normalizeOriginProfile, resolveLocalOriginProfile } from '../core/origin-profile.ts';
 
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -352,6 +353,7 @@ interface RegisterClientArgs {
   boundSlugPrefixes: string[] | undefined;
   boundMaxConcurrent: number | undefined;
   budgetUsdPerDay: string | undefined;
+  originProfile: string | undefined;
 }
 
 export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
@@ -368,6 +370,7 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
     boundSlugPrefixes: undefined,
     boundMaxConcurrent: undefined,
     budgetUsdPerDay: undefined,
+    originProfile: undefined,
   };
   let i = 0;
   let grantTypesSet = false;
@@ -390,6 +393,12 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
       }
       case '--scopes': out.scopes = requireValue(); i += 2; break;
       case '--source': out.sourceId = requireValue(); i += 2; break;
+      case '--origin-profile': {
+        const normalized = normalizeOriginProfile(requireValue());
+        if (!normalized) throw new Error('--origin-profile must be a valid profile identifier');
+        out.originProfile = normalized;
+        i += 2; break;
+      }
       case '--federated-read': {
         const v = requireValue();
         out.federatedRead = v.split(',').map(s => s.trim()).filter(Boolean);
@@ -445,7 +454,7 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
 
 async function registerClient(name: string, args: string[]) {
   if (!name) {
-    console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none] [--bound-tools T1,T2] [--bound-source SOURCE] [--bound-brain BRAIN] [--bound-slug-prefixes P1,P2] [--bound-max-concurrent N] [--budget-usd-per-day USD]');
+    console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--origin-profile PROFILE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none] [--bound-tools T1,T2] [--bound-source SOURCE] [--bound-brain BRAIN] [--bound-slug-prefixes P1,P2] [--bound-max-concurrent N] [--budget-usd-per-day USD]');
     process.exit(1);
   }
   let parsed: RegisterClientArgs;
@@ -453,7 +462,7 @@ async function registerClient(name: string, args: string[]) {
     parsed = parseRegisterClientArgs(args);
   } catch (e: any) {
     console.error(`Error: ${e.message}`);
-    console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none] [--bound-tools T1,T2] [--bound-source SOURCE] [--bound-brain BRAIN] [--bound-slug-prefixes P1,P2] [--bound-max-concurrent N] [--budget-usd-per-day USD]');
+    console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--origin-profile PROFILE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none] [--bound-tools T1,T2] [--bound-source SOURCE] [--bound-brain BRAIN] [--bound-slug-prefixes P1,P2] [--bound-max-concurrent N] [--budget-usd-per-day USD]');
     process.exit(1);
   }
   const { grantTypes, scopes, sourceId, federatedRead, redirectUris, tokenEndpointAuthMethod } = parsed;
@@ -475,6 +484,7 @@ async function registerClient(name: string, args: string[]) {
       const provider = new GBrainOAuthProvider({ sql });
       const { clientId, clientSecret } = await provider.registerClientManual(
         name, grantTypes, scopes, redirectUris, sourceId, federatedRead, tokenEndpointAuthMethod, agentBindings,
+        parsed.originProfile ?? resolveLocalOriginProfile(),
       );
       const effectiveFederated = federatedRead && federatedRead.length > 0 ? federatedRead : [sourceId];
       const effectiveAuthMethod = tokenEndpointAuthMethod || 'client_secret_post';

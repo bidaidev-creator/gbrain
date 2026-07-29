@@ -74,6 +74,7 @@ export interface FenceInputFact {
   validFrom?: Date;
   embedding: Float32Array | null;
   sessionId: string | null;
+  originProfile?: string;
 }
 
 export interface FenceWriteResult {
@@ -289,6 +290,7 @@ export async function writeFactsToFence(
           validUntil:  undefined,
           source:      f.source,
           context:     f.context ?? undefined,
+          originProfile: f.originProfile,
         });
         body = updated;
         assignedRowNums.push(rowNum);
@@ -329,6 +331,7 @@ export async function writeFactsToFence(
         ...row,
         embedding:      facts[i].embedding,
         source_session: facts[i].sessionId,
+        origin_profile: facts[i].originProfile ?? row.origin_profile ?? null,
       }));
 
       const result = await engine.insertFacts(enriched, {

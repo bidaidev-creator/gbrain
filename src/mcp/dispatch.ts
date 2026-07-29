@@ -48,6 +48,8 @@ export interface DispatchOpts {
    * resolves it from the per-token allow-list (eE3).
    */
   sourceId?: string;
+  /** Trusted process identity for local stdio/subagent dispatch. HTTP uses auth.originProfile. */
+  originProfile?: string;
   /**
    * v0.31 (eD3): hook called by the dispatcher AFTER op.handler succeeds
    * to compute `_meta.brain_hot_memory` for the response. Wrapped in its
@@ -210,6 +212,7 @@ export function buildOperationContext(
     // this fallback covers code paths that historically passed undefined.
     sourceId: opts.sourceId ?? 'default',
     auth: opts.auth,
+    originProfile: opts.auth?.originProfile ?? opts.originProfile,
   };
 }
 

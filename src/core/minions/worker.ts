@@ -969,6 +969,7 @@ export class MinionWorker extends EventEmitter {
       id: job.id,
       name: job.name,
       data: job.data,
+      origin_profile: job.origin_profile,
       attempts_made: job.attempts_made,
       signal: abort.signal,
       deadlineAtMs: job.timeout_at != null ? job.timeout_at.getTime() : null,

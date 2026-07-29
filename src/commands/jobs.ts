@@ -1727,6 +1727,10 @@ export async function registerBuiltinHandlers(
         engine,
         sourceId,
         sessionId: typeof job.data.sessionId === 'string' ? job.data.sessionId : null,
+        // The persisted page is authoritative, including an explicit unknown
+        // origin. Mutable JSON payload data and worker ambient identity are
+        // never provenance inputs; the dedicated job column is audit metadata.
+        originProfile: page.origin_profile ?? undefined,
         source,
         mode: 'inline',
         notabilityFilter: job.data.notabilityFilter === 'high-only' ? 'high-only' : 'all',

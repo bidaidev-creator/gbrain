@@ -509,6 +509,7 @@ function remoteFactToRow(o: Record<string, unknown>): FactRow {
     consolidated_into: typeof o.consolidated_into === 'number' ? o.consolidated_into : null,
     source: typeof o.source === 'string' ? o.source : '',
     source_session: typeof o.source_session === 'string' ? o.source_session : null,
+    origin_profile: typeof o.origin_profile === 'string' ? o.origin_profile : null,
     confidence: typeof o.confidence === 'number' ? o.confidence : 0.5,
     embedding: null,
     embedded_at: null,

@@ -224,6 +224,7 @@ describe('facts-absorb-v2 handler provenance', () => {
         compiled_truth: body,
         timeline: '',
         frontmatter: {},
+        origin_profile: 'patrick',
       });
       __setChatTransportForTests(async (): Promise<ChatResult> => ({
         text: JSON.stringify({ facts: [{
@@ -246,10 +247,11 @@ describe('facts-absorb-v2 handler provenance', () => {
         slug,
         sourceId: 'default',
         source: 'mcp:put_page',
+        originProfile: 'default',
         compiledTruthSha256: sha256(body),
         canonicalFileSha256: sha256(body),
         provenanceVersion: 2,
-      }, { queue: 'facts-provenance-v2-live' });
+      }, { queue: 'facts-provenance-v2-live', origin_profile: 'default' });
       const [legacyBefore] = await engine.executeRaw<Record<string, unknown>>(
         `SELECT * FROM minion_jobs WHERE id = $1`, [legacy.id],
       );
@@ -274,6 +276,12 @@ describe('facts-absorb-v2 handler provenance', () => {
       expect(finished?.status).toBe('completed');
       expect(legacyAfter).toEqual(legacyBefore);
       expect(readFileSync(filePath, 'utf-8')).toContain('## Facts');
+      const inserted = await engine.executeRaw<{ origin_profile: string | null }>(
+        `SELECT origin_profile FROM facts WHERE source_id = 'default' AND source_markdown_slug = $1`,
+        [slug],
+      );
+      expect(inserted.length).toBeGreaterThan(0);
+      expect(inserted.every(row => row.origin_profile === 'patrick')).toBe(true);
     } finally {
       await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
       rmSync(root, { recursive: true, force: true });

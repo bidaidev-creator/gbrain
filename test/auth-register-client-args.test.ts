@@ -45,6 +45,11 @@ describe('parseRegisterClientArgs', () => {
     expect(out.sourceId).toBe('dept-x');
   });
 
+  test('--origin-profile normalizes the durable profile identity', () => {
+    const out = parseRegisterClientArgs(['--origin-profile', 'PAtrick']);
+    expect(out.originProfile).toBe('patrick');
+  });
+
   test('--federated-read comma-separated → array', () => {
     const out = parseRegisterClientArgs(['--federated-read', 'dept-x,wecare,shared']);
     expect(out.federatedRead).toEqual(['dept-x', 'wecare', 'shared']);

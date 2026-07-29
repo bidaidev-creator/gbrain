@@ -47,6 +47,8 @@ export interface FactsBackstopCtx {
   sourceId: string;
   /** source_session for provenance; null if absent. */
   sessionId: string | null;
+  /** Trusted submitter profile; survives durable queue handoff. */
+  originProfile?: string;
   /**
    * Provenance source string written into facts.source. Stable values:
    *   - 'sync:import'        — git sync post-import hook
@@ -238,7 +240,8 @@ export async function runFactsBackstop(
             queue: 'facts-provenance-v2-live',
             // Content-hash key: re-submits after edits, dedups rapid
             // identical writes (idempotent ON CONFLICT returns existing row).
-            idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${parsedPage.slug}:${compiledTruthSha256}:${revisionCtx.sourceFileSha256}`,
+            idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${ctx.originProfile ? `origin:known:${ctx.originProfile}` : 'origin:none'}:${parsedPage.slug}:${compiledTruthSha256}:${revisionCtx.sourceFileSha256}`,
+            origin_profile: ctx.originProfile,
             max_attempts: 3,
             timeout_ms: 600_000,
           },
@@ -523,6 +526,7 @@ async function runPipelineWithBody(
       notability: f.notability,
       source: f.source,
       source_session: f.source_session ?? null,
+      origin_profile: ctx.originProfile ?? null,
       confidence: f.confidence,
       embedding: f.embedding ?? null,
     };
@@ -555,6 +559,7 @@ async function runPipelineWithBody(
       validFrom: f.valid_from ?? new Date(),
       embedding: f.embedding ?? null,
       sessionId: f.source_session ?? null,
+      originProfile: ctx.originProfile,
     }));
 
     const result = await writeFactsToFence(
@@ -595,6 +600,7 @@ async function runPipelineWithBody(
           notability: f.notability,
           source: f.source,
           source_session: f.source_session ?? null,
+          origin_profile: ctx.originProfile ?? null,
           confidence: f.confidence,
           embedding: f.embedding ?? null,
         };
