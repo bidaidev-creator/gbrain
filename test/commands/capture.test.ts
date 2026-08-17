@@ -177,6 +177,25 @@ describe('capture — local install integration', () => {
     expect(fs.existsSync(onDisk)).toBe(true);
   });
 
+  test('local capture stamps trusted process origin into DB and write-through Markdown', async () => {
+    const previous = process.env.GBRAIN_ORIGIN_PROFILE;
+    process.env.GBRAIN_ORIGIN_PROFILE = 'patrick';
+    const origLog = console.log;
+    console.log = () => undefined;
+    try {
+      await runCapture(engine, ['--slug', 'inbox/local-origin', '--quiet', 'origin-aware capture']);
+    } finally {
+      console.log = origLog;
+      if (previous === undefined) delete process.env.GBRAIN_ORIGIN_PROFILE;
+      else process.env.GBRAIN_ORIGIN_PROFILE = previous;
+    }
+
+    const page = await engine.getPage('inbox/local-origin');
+    expect(page?.origin_profile).toBe('patrick');
+    const onDisk = fs.readFileSync(path.join(brainDir, 'inbox/local-origin.md'), 'utf8');
+    expect(onDisk).toContain('\norigin_profile: patrick\n');
+  });
+
   test('default slug is inbox/YYYY-MM-DD-<hash8> when --slug not provided', async () => {
     const logCaptured: string[] = [];
     const origLog = console.log;

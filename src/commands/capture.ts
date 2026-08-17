@@ -39,6 +39,7 @@ import { computeContentHash } from '../core/ingestion/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { resolveSourceWithTier } from '../core/source-resolver.ts';
+import { resolveLocalOriginProfile } from '../core/origin-profile.ts';
 
 interface RunOpts {
   content?: string;
@@ -566,6 +567,10 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
     },
     dryRun: false,
     remote: false,
+    // Local CLI identity is trusted process configuration. Capture builds its
+    // own OperationContext (rather than using cli.ts makeContext), so it must
+    // propagate the same origin resolver explicitly.
+    originProfile: resolveLocalOriginProfile(),
     // v0.39.3.0 CV15: thread the resolved source from the canonical 6-tier
     // chain (was `parsed.source ?? 'default'` pre-fix, which silently
     // ignored env / dotfile / local_path / brain_default tiers — divergent
