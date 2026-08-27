@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { acquirePageLock } from '../src/core/page-lock.ts';
 
 describe('source-qualified page locks', () => {
-  test('same slug in different sources does not contend', async () => {
+  test('same slug in default and non-default sources does not contend', async () => {
     const lockRoot = mkdtempSync(join(tmpdir(), 'gbrain-source-lock-'));
-    const first = await acquirePageLock('people/alice', { lockRoot, sourceId: 'source-a' });
+    const first = await acquirePageLock('people/alice', { lockRoot, sourceId: 'default' });
     expect(first).not.toBeNull();
     try {
-      const second = await acquirePageLock('people/alice', { lockRoot, sourceId: 'source-b' });
+      const second = await acquirePageLock('people/alice', { lockRoot, sourceId: 'source-a' });
       expect(second).not.toBeNull();
       await second?.release();
     } finally {

@@ -71,6 +71,7 @@ export const HANDLER_DEFAULT_TIMEOUT_MS: Readonly<Record<string, number>> = {
   // null-default and got dead-lettered mid-generation on slow chat providers
   // (facts silently lost) — exactly the failure this file exists to prevent.
   'facts-absorb': TEN_MIN_MS,
+  'facts-absorb-v2': TEN_MIN_MS,
   // Per-page contextual reindex jobs process chunks sequentially with one
   // rate-leased LLM synopsis call per chunk; large transcript pages need more
   // than the standard 30-min long-job budget.
@@ -106,6 +107,7 @@ export const HANDLER_DEFAULT_LOCK_DURATION_MS: Readonly<Record<string, number>> 
   contextual_reindex_per_chunk: FIVE_MIN_MS,
   chronicle_extract: TWO_MIN_MS,
   'facts-absorb': TWO_MIN_MS,
+  'facts-absorb-v2': TWO_MIN_MS,
 };
 
 export function defaultLockDurationMsFor(jobName: string): number | null {

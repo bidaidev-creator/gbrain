@@ -300,7 +300,7 @@ export async function fixBacklinkGaps(
           });
         }
         outcome.fixed += inserted;
-      }, { timeoutMs: 10_000, lockRoot: opts?.lockRoot });
+      }, { timeoutMs: 10_000, lockRoot: opts?.lockRoot, sourceId: 'default' });
     } catch (e) {
       outcome.skipped.push({
         page: targetPage,

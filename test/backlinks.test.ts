@@ -419,31 +419,42 @@ describe('fixBacklinkGaps safety pipeline', () => {
     }
   });
 
-  test('held page lock → that file skipped with a reason, others still fixed', async () => {
+  test('default-source backlink repair contends with fact and timeline page writers', async () => {
     const { root, lockRoot, cleanup } = makeFixture();
     try {
       writeFileSync(join(root, 'people/alice.md'), `${fence}\ntype: person\n${fence}\n# Alice\n`);
       writeFileSync(join(root, 'people/bob.md'), `${fence}\ntype: person\n${fence}\n# Bob\n`);
-      const held = await acquirePageLock('people/alice', { lockRoot });
+      // Facts fence and timeline write-through both lock the default source
+      // with this [sourceId, slug] coordinate. Backlink repair must wait on
+      // that same coordinate instead of taking the legacy slug-only lock.
+      const held = await acquirePageLock('people/alice', { lockRoot, sourceId: 'default' });
       expect(held).not.toBeNull();
+      let released = false;
       try {
-        const outcome = await fixBacklinkGaps(
+        const repairing = fixBacklinkGaps(
           root,
           [gapFor('people/alice.md'), gapFor('people/bob.md')],
           false,
           { lockRoot },
         );
-        expect(outcome.fixed).toBe(1); // bob only
-        expect(outcome.skipped).toHaveLength(1);
-        expect(outcome.skipped[0].page).toBe('people/alice.md');
-        expect(outcome.skipped[0].reason).toContain('lock');
-      } finally {
+        const state = await Promise.race([
+          repairing.then(() => 'resolved' as const),
+          new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 50)),
+        ]);
+        expect(state).toBe('pending');
+
         await held!.release();
+        released = true;
+        const outcome = await repairing;
+        expect(outcome.fixed).toBe(2);
+        expect(outcome.skipped).toHaveLength(0);
+      } finally {
+        if (!released) await held!.release();
       }
     } finally {
       cleanup();
     }
-  }, 15_000);
+  });
 
   test('frontmatter-only page (empty body) gets a section appended after the fence', async () => {
     const { root, lockRoot, cleanup } = makeFixture();
