@@ -29,10 +29,11 @@ export interface PgFactsDeps {
 export async function insertFact(
   deps: PgFactsDeps,
     input: NewFact,
-    ctx: { source_id: string; supersedeId?: number },
+    ctx: { source_id: string; supersedeId?: number; idempotency?: 'exact-active' },
   ): Promise<{ id: number; status: FactInsertStatus }> {
     const sql = deps.sql;
-    const validFrom = input.valid_from ?? new Date();
+    const requestedValidFrom = input.valid_from ?? null;
+    const validFrom = requestedValidFrom ?? new Date();
     const validUntil = input.valid_until ?? null;
     const kind = input.kind ?? 'fact';
     const visibility = input.visibility ?? 'private';
@@ -84,10 +85,35 @@ export async function insertFact(
       return { id: newId, status: 'superseded' };
     }
 
-    // Plain insert path with optional advisory lock for the dedup window.
-    const id = await sql.begin(async (tx) => {
-      if (entitySlug) {
-        // Lock-census (PR6 D5): COMPLIANT — key is already source-scoped (source_id || ':' || entity_slug).
+    const exactKey = JSON.stringify([
+      ctx.source_id, entitySlug, input.fact, kind, visibility, notability,
+      context, input.source ?? null, sourceSession, originProfile,
+      validUntil?.toISOString() ?? null, confidence,
+      claimMetric, claimValue, claimUnit, claimPeriod,
+    ]);
+    const outcome = await sql.begin(async (tx) => {
+      if (ctx.idempotency === 'exact-active') {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${exactKey}, 0))`;
+        const prior = await tx<Array<{ id: number }>>`
+          SELECT id FROM facts
+           WHERE source_id = ${ctx.source_id} AND fact = ${input.fact} AND kind = ${kind}
+             AND entity_slug IS NOT DISTINCT FROM ${entitySlug}
+             AND visibility = ${visibility} AND notability = ${notability}
+             AND context IS NOT DISTINCT FROM ${context}
+             AND source IS NOT DISTINCT FROM ${input.source ?? null}
+             AND source_session IS NOT DISTINCT FROM ${sourceSession}
+             AND origin_profile IS NOT DISTINCT FROM ${originProfile}
+             AND (${requestedValidFrom}::timestamptz IS NULL OR valid_from = ${requestedValidFrom})
+             AND valid_until IS NOT DISTINCT FROM ${validUntil}
+             AND confidence = ${confidence}
+             AND claim_metric IS NOT DISTINCT FROM ${claimMetric}
+             AND claim_value IS NOT DISTINCT FROM ${claimValue}
+             AND claim_unit IS NOT DISTINCT FROM ${claimUnit}
+             AND claim_period IS NOT DISTINCT FROM ${claimPeriod}
+             AND expired_at IS NULL
+           ORDER BY id ASC LIMIT 1`;
+        if (prior[0]) return { id: Number(prior[0].id), status: 'duplicate' as const };
+      } else if (entitySlug) {
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${ctx.source_id} || ':' || ${entitySlug}, 0))`;
       }
       const ins = await tx<Array<{ id: number }>>`
@@ -103,9 +129,9 @@ export async function insertFact(
           ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}, ${originProfile}
         ) RETURNING id
       `;
-      return Number(ins[0].id);
+      return { id: Number(ins[0].id), status: 'inserted' as const };
     });
-    return { id, status: 'inserted' };
+    return outcome;
   }
 
 export async function expireFact(deps: PgFactsDeps, id: number, opts?: { supersededBy?: number; at?: Date }): Promise<boolean> {
@@ -123,7 +149,10 @@ export async function insertFacts(
   deps: PgFactsDeps,
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string; superseded_by_row?: number }>,
     ctx: { source_id: string },
-    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean } },
+    opts?: {
+      deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean };
+      originProfileAuthority?: 'trusted-job';
+    },
   ): Promise<{ inserted: number; ids: number[]; warnings: string[]; deleted: number }> {
     if (rows.length === 0) return { inserted: 0, ids: [], warnings: [], deleted: 0 };
 
@@ -136,6 +165,18 @@ export async function insertFacts(
     // v0.46 (#3014): captured inside the transaction below when
     // deleteForPageFirst runs; stays 0 for the standalone insert path.
     let deleted = 0;
+    // Trusted non-null origins temporarily insert with a NULL page slug so
+    // migration 143's page-origin trigger cannot replace immutable job
+    // provenance. Serialize each real fence coordinate before the
+    // existence-check/temporary-insert/restore sequence. Sorted acquisition
+    // avoids batch-order deadlocks, and xact-scoped advisory locks make the
+    // engine operation safe even when called outside the filesystem lock.
+    const trustedFenceLockKeys = opts?.originProfileAuthority === 'trusted-job'
+      ? [...new Set(rows
+          .filter(row => row.origin_profile != null)
+          .map(row => JSON.stringify([ctx.source_id, row.source_markdown_slug, row.row_num])))]
+          .sort()
+      : [];
     // Single transaction so the v51 partial UNIQUE index can roll back
     // the whole batch on constraint violation. Per-row INSERTs (not
     // multi-row VALUES) keep the embedding-vs-no-embedding branching
@@ -144,6 +185,9 @@ export async function insertFacts(
     // stamped inline here, and `superseded by #N` references are resolved
     // to `facts.superseded_by` in a second pass below (same transaction).
     const ids = await sql.begin(async (tx) => {
+      for (const lockKey of trustedFenceLockKeys) {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`gbrain:facts-origin:${lockKey}`}, 0))`;
+      }
       // v0.46 (#3014) — atomic reconcile: wipe the page's fence-owned rows
       // as the FIRST statement of this transaction so a failing insert
       // below rolls the delete back too. Inlined (not a deleteFactsForPage
@@ -204,6 +248,27 @@ export async function insertFacts(
         // v0.40.2.0 — event_type column (Commit 1 migration v89).
         const eventType   = input.event_type   ?? null;
 
+        const preserveTrustedJobOrigin =
+          opts?.originProfileAuthority === 'trusted-job' && originProfile !== null;
+        // See the PGLite implementation: the trusted-job lane temporarily
+        // uses a NULL page slug to bypass only the insert-time page-origin
+        // inheritance trigger. Reproduce the normal v51 duplicate skip before
+        // entering that temporary keyspace. writeFactsToFence holds the
+        // source-aware page lock around this transaction.
+        if (preserveTrustedJobOrigin) {
+          const existing = await tx<Array<{ id: number }>>`
+            SELECT id FROM facts
+            WHERE source_id = ${ctx.source_id}
+              AND source_markdown_slug = ${input.source_markdown_slug}
+              AND row_num = ${input.row_num}
+            LIMIT 1
+          `;
+          if (existing[0]) {
+            rowIds.push(null);
+            continue;
+          }
+        }
+        const insertSourceMarkdownSlug = preserveTrustedJobOrigin ? null : input.source_markdown_slug;
         const ins = await tx<Array<{ id: number }>>`
           INSERT INTO facts (
             source_id, entity_slug, fact, kind, visibility, notability, context,
@@ -216,7 +281,7 @@ export async function insertFacts(
             ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
             ${validFrom}, ${validUntil}, ${expiredAt}, ${input.source}, ${sourceSession}, ${confidence},
             ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
-            ${input.row_num}, ${input.source_markdown_slug},
+            ${input.row_num}, ${insertSourceMarkdownSlug},
             ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod},
             ${eventType}, ${originProfile}
           )
@@ -227,6 +292,10 @@ export async function insertFacts(
         `;
         if (ins[0]) out.push(Number(ins[0].id));
         rowIds.push(ins[0] ? Number(ins[0].id) : null);
+        if (ins[0] && preserveTrustedJobOrigin) {
+          await tx`UPDATE facts SET source_markdown_slug = ${input.source_markdown_slug}
+                    WHERE id = ${Number(ins[0].id)}`;
+        }
       }
 
       // v0.46 (#3014) — second pass: resolve `superseded by #N` page-local

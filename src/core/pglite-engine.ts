@@ -33,7 +33,7 @@ import type {
   TakesScorecard, TakesScorecardOpts, CalibrationBucket, CalibrationCurveOpts,
   FactRow, FactInsertStatus,
   NewFact, FactListOpts, FactsHealth,
-  SourceRow,
+  SourceRow, PutPageOpts,
 } from './engine.ts';
 import { MAX_SEARCH_LIMIT, clampSearchLimit } from './engine.ts';
 // Engine-path imports stay static unless a call site carries an explicit
@@ -1693,17 +1693,11 @@ export class PGLiteEngine implements BrainEngine {
     return { slug: r.slug, id: Number(r.id) };
   }
 
-  async putPage(slug: string, page: PageInput, opts?: { sourceId?: string; allowEmptyOverwrite?: boolean }): Promise<Page> {
+  async putPage(slug: string, page: PageInput, opts?: PutPageOpts): Promise<Page> {
     slug = validateSlug(slug);
     const hash = page.content_hash || contentHash(page);
     const frontmatter = page.frontmatter || {};
     const sourceId = opts?.sourceId ?? 'default';
-
-    // Data-loss guard (mirrors postgres-engine.ts): a page edit is a
-    // read-modify-write; if the read returned empty, the modify lands on
-    // nothing and this upsert would blank the body over real content. Only
-    // fires when the incoming body is itself blank. Deletes use deletePage; a
-    // deliberate clear passes allowEmptyOverwrite. See isBlankBody.
     if (isBlankBody(page.compiled_truth) && !opts?.allowEmptyOverwrite) {
       const { rows: prior } = await this.db.query<{ compiled_truth: string | null }>(
         `SELECT compiled_truth FROM pages
@@ -1721,15 +1715,9 @@ export class PGLiteEngine implements BrainEngine {
       }
     }
 
-    // v0.18.0 Step 5+: source_id is now in the INSERT column list so multi-
-    // source callers land on the intended (source_id, slug) row. Omitting it
-    // let the schema DEFAULT 'default' apply, fabricating duplicate slugs that
-    // later made bare-slug subqueries return multiple rows.
-    // ON CONFLICT target is (source_id, slug); global UNIQUE(slug) dropped in v17.
+
     const pageKind = page.page_kind || 'markdown';
-    // v0.29.1 — additive opt-in columns. COALESCE(EXCLUDED.x, pages.x)
-    // preserves existing values when caller omits them (auto-link path,
-    // code reindex, etc.). Mirrors postgres-engine.ts.
+
     const effectiveDate = page.effective_date instanceof Date
       ? page.effective_date.toISOString()
       : (page.effective_date ?? null);
@@ -1739,17 +1727,21 @@ export class PGLiteEngine implements BrainEngine {
     const chunkerVersion = page.chunker_version ?? null;
     const sourcePath = page.source_path ?? null;
     const originProfile = page.origin_profile ?? null;
-    // v0.39.3.0 provenance write-through (WARN-8 + CV12). Mirrors postgres-engine.ts.
-    // Server stamps `ingested_at = now()` ONLY when any provenance field is being
-    // written this call. COALESCE-preserve UPDATE keeps the prior first-write
-    // timestamp intact so the audit trail survives routine edits.
+
     const sourceKind = page.source_kind ?? null;
     const sourceUri = page.source_uri ?? null;
     const ingestedVia = page.ingested_via ?? null;
     const ingestedAt = (sourceKind || sourceUri || ingestedVia) ? new Date().toISOString() : null;
+    const sourceKindGuard = opts?.sourceKindGuard;
     const { rows } = await this.db.query(
-      `INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, origin_profile, source_kind, source_uri, ingested_via, ingested_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now(), $10::timestamptz, $11, $12, COALESCE($13, ${MARKDOWN_CHUNKER_VERSION}), $14, $15, $16, $17, $18, $19::timestamptz)
+      `WITH eligible AS MATERIALIZED (
+         SELECT 1 FROM pages
+          WHERE source_id = $1 AND slug = $2 AND source_kind = $20
+          FOR UPDATE
+       )
+       INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, origin_profile, source_kind, source_uri, ingested_via, ingested_at)
+       SELECT $1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now(), $10::timestamptz, $11, $12, COALESCE($13, ${MARKDOWN_CHUNKER_VERSION}), $14, $15, $16, $17, $18, $19::timestamptz
+        WHERE NOT $22::boolean OR $21::boolean OR EXISTS (SELECT 1 FROM eligible)
        ON CONFLICT (source_id, slug) DO UPDATE SET
          type = EXCLUDED.type,
          page_kind = EXCLUDED.page_kind,
@@ -1773,8 +1765,9 @@ export class PGLiteEngine implements BrainEngine {
          source_uri            = COALESCE(EXCLUDED.source_uri,            pages.source_uri),
          ingested_via          = COALESCE(EXCLUDED.ingested_via,          pages.ingested_via),
          ingested_at           = COALESCE(EXCLUDED.ingested_at,           pages.ingested_at)
+       WHERE NOT $22::boolean OR pages.source_kind = $20
        RETURNING id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, origin_profile, source_kind, source_uri, ingested_via, ingested_at`,
-      [sourceId, slug, page.type, pageKind, sanitizeText(page.title), sanitizeText(page.compiled_truth), sanitizeText(page.timeline || ''), JSON.stringify(frontmatter), hash, effectiveDate, effectiveDateSource, importFilename, chunkerVersion, sourcePath, originProfile, sourceKind, sourceUri, ingestedVia, ingestedAt]
+      [sourceId, slug, page.type, pageKind, sanitizeText(page.title), sanitizeText(page.compiled_truth), sanitizeText(page.timeline || ''), JSON.stringify(frontmatter), hash, effectiveDate, effectiveDateSource, importFilename, chunkerVersion, sourcePath, originProfile, sourceKind, sourceUri, ingestedVia, ingestedAt, sourceKindGuard?.expected ?? null, sourceKindGuard?.allowInsert ?? false, sourceKindGuard !== undefined]
     );
     // PGLite can return zero rows from INSERT ... ON CONFLICT DO UPDATE ...
     // RETURNING in no-op/trigger edge cases, which made rowToPage(undefined)
@@ -1782,6 +1775,12 @@ export class PGLiteEngine implements BrainEngine {
     // skip the file during sync. The row WAS written, so re-read instead of
     // crashing.
     if (rows.length === 0) {
+      if (sourceKindGuard) {
+        throw new Error(
+          `putPage: source_kind authority conflict for ${sourceId}/${slug}; ` +
+          `expected existing owner ${sourceKindGuard.expected}`,
+        );
+      }
       const reread = await this.getPage(slug, { sourceId });
       if (reread) return reread;
       throw new Error(`putPage: RETURNING produced no row for ${sourceId}/${slug}`);
@@ -5207,7 +5206,7 @@ export class PGLiteEngine implements BrainEngine {
 
   async insertFact(
     input: NewFact,
-    ctx: { source_id: string; supersedeId?: number },
+    ctx: { source_id: string; supersedeId?: number; idempotency?: 'exact-active' },
   ): Promise<{ id: number; status: FactInsertStatus }> {
     return factsImpl.insertFact(this.factsDeps, input, ctx);
   }
@@ -5219,7 +5218,7 @@ export class PGLiteEngine implements BrainEngine {
   async insertFacts(
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string; superseded_by_row?: number }>,
     ctx: { source_id: string },
-    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean } },
+    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean }; originProfileAuthority?: 'trusted-job' },
   ): Promise<{ inserted: number; ids: number[]; warnings: string[]; deleted: number }> {
     return factsImpl.insertFacts(this.factsDeps, rows, ctx, opts);
   }

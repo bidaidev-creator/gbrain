@@ -15,8 +15,17 @@
  * etc.) doesn't get dropped the same way.
  */
 
-import { describe, test, expect } from 'bun:test';
-import { extractFactsFromTurn, parseExtractorJson } from '../src/core/facts/extract.ts';
+import { afterEach, describe, test, expect } from 'bun:test';
+import { extractFactsFromTurn, extractFactsFromTurnWithOutcome, parseExtractorJson } from '../src/core/facts/extract.ts';
+import {
+  __setChatTransportForTests,
+  __setEmbedTransportForTests,
+  configureGateway,
+  resetGateway,
+  type ChatResult,
+} from '../src/core/ai/gateway.ts';
+
+afterEach(() => resetGateway());
 
 describe('extractFactsFromTurn', () => {
   test('empty turn returns no facts', async () => {
@@ -46,6 +55,37 @@ describe('extractFactsFromTurn', () => {
     // No ANTHROPIC_API_KEY in test env → isAvailable('chat') is false →
     // empty array, no throw.
     expect(Array.isArray(r)).toBe(true);
+  });
+
+  test('threads the worker signal into per-fact embedding', async () => {
+    configureGateway({
+      embedding_model: 'openai:text-embedding-3-small',
+      embedding_dimensions: 2,
+      env: { OPENAI_API_KEY: 'sk-test-only' },
+    });
+    __setChatTransportForTests(async (): Promise<ChatResult> => ({
+      text: JSON.stringify({ facts: [{
+        fact: 'signal reaches embedding', kind: 'fact', confidence: 1, notability: 'high',
+      }] }),
+      blocks: [], stopReason: 'end',
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_tokens: 0 },
+      model: 'test:stub', providerId: 'test',
+    }));
+    const controller = new AbortController();
+    let transportSignal: AbortSignal | undefined;
+    __setEmbedTransportForTests(async (input) => {
+      transportSignal = input.abortSignal;
+      controller.abort(new Error('lease-lost-during-embed'));
+      input.abortSignal?.throwIfAborted();
+      return { embeddings: [[0.1, 0.2]], usage: { tokens: 1 } } as any; // eslint-disable-line @typescript-eslint/no-explicit-any
+    });
+
+    await expect(extractFactsFromTurnWithOutcome({
+      turnText: 'A durable fact that needs an embedding.',
+      source: 'test:cancellation',
+      abortSignal: controller.signal,
+    })).rejects.toThrow('lease-lost-during-embed');
+    expect(transportSignal?.aborted).toBe(true);
   });
 });
 

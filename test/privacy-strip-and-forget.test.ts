@@ -23,6 +23,7 @@ import { forgetFactInFence } from '../src/core/facts/forget.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence } from '../src/core/facts-fence.ts';
 import { operations } from '../src/core/operations.ts';
 import type { OperationContext } from '../src/core/ops/contract.ts';
+import { withPageLock } from '../src/core/page-lock.ts';
 
 let engine: PGLiteEngine;
 let brainDir: string;
@@ -727,6 +728,47 @@ function seedFile(slug: string, rows: string): void {
 }
 
 describe('forgetFactInFence — fence path (happy)', () => {
+  test('uses the fact source when locking a non-default-source page', async () => {
+    const sourceId = 'forget-source-aware';
+    const sourceDir = join(brainDir, sourceId);
+    const slug = 'people/shared-slug';
+    mkdirSync(join(sourceDir, 'people'), { recursive: true });
+    await engine.executeRaw(
+      `INSERT INTO sources (id, name, local_path)
+       VALUES ($1, $1, $2)
+       ON CONFLICT (id) DO UPDATE SET local_path = EXCLUDED.local_path`,
+      [sourceId, sourceDir],
+    );
+    const inserted = await engine.executeRaw<{ id: number }>(
+      `INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, notability,
+                          valid_from, source, confidence, row_num, source_markdown_slug)
+       VALUES ($1, 'people/alice', 'Source-aware fact', 'fact', 'world', 'medium',
+               now(), 's', 1.0, 1, $2)
+       RETURNING id`,
+      [sourceId, slug],
+    );
+    writeFileSync(
+      join(sourceDir, `${slug}.md`),
+      FENCE_BODY(`| 1 | Source-aware fact | fact | 1.0 | world | medium | 2026-01-01 |  | s |  |`),
+      'utf-8',
+    );
+
+    let forgetPromise!: ReturnType<typeof forgetFactInFence>;
+    let outcomeWhileSourceLockHeld: 'finished' | 'blocked' | undefined;
+    await withPageLock(slug, async () => {
+      forgetPromise = forgetFactInFence(engine, inserted[0].id);
+      outcomeWhileSourceLockHeld = await Promise.race([
+        forgetPromise.then(() => 'finished' as const),
+        Bun.sleep(1_000).then(() => 'blocked' as const),
+      ]);
+    }, { sourceId });
+
+    const result = await forgetPromise;
+    expect(outcomeWhileSourceLockHeld).toBe('blocked');
+    expect(result).toMatchObject({ ok: true, path: 'fence' });
+    expect(readFileSync(join(sourceDir, `${slug}.md`), 'utf-8')).toContain('~~Source-aware fact~~');
+  });
+
   test('rewrites the fence row with strikethrough + valid_until + forgotten context', async () => {
     const id = await seedV51Fact({
       entity_slug: 'people/alice', source_markdown_slug: 'people/alice',

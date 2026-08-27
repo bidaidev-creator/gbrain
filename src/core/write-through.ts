@@ -31,6 +31,7 @@ import {
   isDurabilityHardened, commitWriteThroughFile, currentBranch, getLastPushOutcome,
   type PushLogOutcome,
 } from './brain-repo-durability.ts';
+import { withPageLock } from './page-lock.ts';
 
 /** Minimal logger surface — structurally compatible with operations.ts `Logger`. */
 export interface WriteThroughLogger {
@@ -322,12 +323,12 @@ export async function resolvePageWriteTarget(
  * `skipped` / `error` fields (the DB write is the durable sink; the file is
  * best-effort and reconciled by the next `gbrain sync`).
  */
-export async function writePageThrough(
+async function writePageThroughLocked(
   engine: BrainEngine,
   slug: string,
+  sourceId: string,
   opts: WritePageThroughOpts = {},
 ): Promise<WriteThroughResult> {
-  const sourceId = opts.sourceId ?? 'default';
   try {
     // Opt-out flag: `sync.write_through=false` (or '0'/'off'/'no', any case)
     // makes every page write DB-only, for brains whose host repo is a shared
@@ -441,6 +442,43 @@ export async function writePageThrough(
       path: filePath,
       ...(committed ? { committed, pushed, lastPushStatus } : {}),
     };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    opts.logger?.warn(`[write-through] failed for ${slug}: ${msg}`);
+    return { written: false, error: msg };
+  }
+}
+
+/**
+ * Render/write while the caller already owns the source-qualified page lock.
+ * This is intentionally explicit: only compound mutations that acquired the
+ * lock before their DB write may use it. Ordinary callers use writePageThrough.
+ */
+export function writePageThroughWhileLocked(
+  engine: BrainEngine,
+  slug: string,
+  opts: WritePageThroughOpts = {},
+): Promise<WriteThroughResult> {
+  return writePageThroughLocked(engine, slug, opts.sourceId ?? 'default', opts);
+}
+
+/**
+ * Serialize whole-page rendering with every fence/timeline read-modify-write
+ * for the same source page. The locked implementation is private so callers
+ * cannot accidentally acquire the same non-reentrant page lock twice.
+ */
+export async function writePageThrough(
+  engine: BrainEngine,
+  slug: string,
+  opts: WritePageThroughOpts = {},
+): Promise<WriteThroughResult> {
+  const sourceId = opts.sourceId ?? 'default';
+  try {
+    return await withPageLock(
+      slug,
+      () => writePageThroughLocked(engine, slug, sourceId, opts),
+      { sourceId },
+    );
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     opts.logger?.warn(`[write-through] failed for ${slug}: ${msg}`);

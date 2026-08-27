@@ -61,7 +61,11 @@ const writer = createAuditWriter<SlugFallbackAuditEvent>({
 export function logSlugFallback(
   slug: string,
   sourcePath: string,
-  reason: 'path slugified empty' | 'normalization-equivalent identity restore' = 'path slugified empty',
+  reason:
+    | 'path slugified empty'
+    | 'normalization-equivalent identity restore'
+    | 'sealed root-MCP identity restore' =
+    'path slugified empty',
 ): void {
   // D7 dual logging — every fallback gets an operator-visible stderr line
   // regardless of audit write success. Lives in this caller, not in the

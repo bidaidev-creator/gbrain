@@ -2,6 +2,50 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.46.32.2] - 2026-08-27
+
+**Queued fact extraction and canonical rebuilds now keep the attribution and page state they started with.**
+
+### Fixed
+- Fact-extraction workers now propagate cancellation through model work and
+  per-fact embedding and every pre-commit canonical/DB boundary, and refuse
+  successful completion if
+  timeout, cancellation, or lease loss races the handler's final await. They use
+  the job's immutable enqueue-time profile attribution instead of a page row
+  that may have been deleted or recreated. The trusted insertion lane preserves
+  sequential and concurrent duplicate fence-key retries as idempotent skips on
+  both PostgreSQL and PGLite. DB-only fallback inserts also use an exact-active
+  transactional identity fence, so cancellation after a committed insert can
+  retry without duplicating an unembedded fact. PostgreSQL uses one lock domain
+  for implicit and explicit `valid_from` attempts that can match the same retry,
+  closing a mixed-date visibility race before the duplicate lookup.
+- Canonical-first fact writes now restore the exact prewrite Markdown bytes if
+  the derived DB insert fails, so a durable retry can use its original revision
+  fence instead of terminally skipping a canonical-only fact.
+- Root-level MCP pages written under `mcp/pages/` now import back to their
+  original database slug. Ordinary sync requires an existing server-stamped
+  MCP owner; a fresh rebuild requires the explicit trusted canonical lane, so
+  the round-trip cannot hijack an unrelated root page. Trusted fresh replay
+  restores that server-owned marker so subsequent ordinary sync remains valid,
+  but cannot overwrite an occupied non-MCP root slug; both the fresh/owned
+  predicate and update are enforced in the same database statement.
+- `put_page` now acquires the source-aware page lock before its database write
+  and holds it through file projection, serializing the complete compound
+  mutation with fact, take, timeline, backlink, and forget writers. Page-lock
+  wrappers and raw canonical reconcilers heartbeat their five-minute lease so
+  long embedding/write operations cannot reopen the race by outliving the
+  initial lease. Stale takeover is generation-guarded so delayed reclaimers
+  cannot unlink a fresh winner, and crashed reaper guards expire instead of
+  wedging the slug permanently; normalization-changing input slugs use the
+  same canonical lock identity without nested acquisition.
+- Fresh database rebuilds can restore canonical `origin_profile` values with
+  `gbrain import <repo> --trusted-canonical-replay`. Ordinary import and sync
+  still strip that frontmatter field, and existing non-null attribution remains
+  first-writer immutable.
+
+### Upgrade safety
+- No migration, worker topology, launchd, database, or update-channel changes.
+
 ## [0.46.32.1] - 2026-08-27
 
 **Controlled private-fork release based on exact upstream v0.46.32.0.**

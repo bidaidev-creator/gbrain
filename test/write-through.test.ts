@@ -17,6 +17,7 @@ import { resetGateway } from '../src/core/ai/gateway.ts';
 import { writePageThrough, isWriteThroughDisabled, _resetWriteThroughCacheForTest } from '../src/core/write-through.ts';
 import { importFromContent } from '../src/core/import-file.ts';
 import { serializePageToMarkdown, resolvePageFilePath } from '../src/core/markdown.ts';
+import { withPageLock } from '../src/core/page-lock.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -68,6 +69,26 @@ function walkFiles(dir: string): string[] {
 }
 
 describe('writePageThrough', () => {
+  test('waits for an in-flight fence mutation on the same source page', async () => {
+    await engine.setConfig('sync.repo_path', brainDir);
+    const slug = 'people/write-through-lock-race';
+    await seedPage(slug);
+
+    let writePromise!: Promise<Awaited<ReturnType<typeof writePageThrough>>>;
+    let outcomeWhileLocked: 'finished' | 'blocked' | undefined;
+    await withPageLock(slug, async () => {
+      writePromise = writePageThrough(engine, slug, { sourceId: 'default' });
+      outcomeWhileLocked = await Promise.race([
+        writePromise.then(() => 'finished' as const),
+        Bun.sleep(100).then(() => 'blocked' as const),
+      ]);
+    }, { sourceId: 'default' });
+
+    const result = await writePromise;
+    expect(outcomeWhileLocked).toBe('blocked');
+    expect(result.written).toBe(true);
+  });
+
   test('files a root-level MCP page under mcp/pages while preserving its DB slug', async () => {
     await engine.setConfig('sync.repo_path', brainDir);
     const slug = 'acme-example-work-rules';

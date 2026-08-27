@@ -60,7 +60,7 @@ export interface SourceRow {
   last_sync_at: Date | null;
   config: Record<string, unknown>;
 }
-
+export type PutPageOpts = { sourceId?: string; allowEmptyOverwrite?: boolean; sourceKindGuard?: { expected: string; allowInsert: boolean } };
 export interface TraverseGraphOpts {
   sourceId?: string;
   sourceIds?: string[];
@@ -767,7 +767,7 @@ export interface BrainEngine {
    * `isBlankBody`). Pass it only when clearing a body is the deliberate intent;
    * deleting a page goes through `deletePage`/`softDeletePage`, not this path.
    */
-  putPage(slug: string, page: PageInput, opts?: { sourceId?: string; allowEmptyOverwrite?: boolean }): Promise<Page>;
+  putPage(slug: string, page: PageInput, opts?: PutPageOpts): Promise<Page>;
   /**
    * v0.41.13 (#1309) — identity-based dedup pre-check for the import pipeline.
    *
@@ -1959,7 +1959,7 @@ export interface BrainEngine {
    */
   insertFact(
     input: NewFact,
-    ctx: { source_id: string; supersedeId?: number },
+    ctx: { source_id: string; supersedeId?: number; idempotency?: 'exact-active' },
   ): Promise<{ id: number; status: FactInsertStatus }>;
 
   /**
@@ -2003,7 +2003,7 @@ export interface BrainEngine {
   insertFacts(
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string; superseded_by_row?: number }>,
     ctx: { source_id: string },
-    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean } },
+    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean }; originProfileAuthority?: 'trusted-job' },
   ): Promise<{ inserted: number; ids: number[]; warnings: string[]; deleted: number }>;
 
   /**

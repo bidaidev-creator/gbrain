@@ -447,8 +447,13 @@ export async function extractFactsFromTurnWithOutcome(
 
     let embedding: Float32Array | null = null;
     try {
-      embedding = await embedOne(factText);
+      embedding = await embedOne(factText, { abortSignal: input.abortSignal });
     } catch (err) {
+      // Provider/SDK aborts may surface the caller's arbitrary signal.reason
+      // (for example Error('lock-lost')) rather than an AbortError. Consult
+      // the authoritative worker signal before classifying this as a
+      // fail-soft embedding outage.
+      input.abortSignal?.throwIfAborted();
       if (isAbort(err)) throw err;
       // Gateway-down → NULL embedding; classifier still runs without
       // fast-path. (eE8 distinction.)

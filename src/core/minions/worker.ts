@@ -1318,6 +1318,11 @@ export class MinionWorker extends EventEmitter {
         // job so chat_usage_log rows carry `phase = 'job:<name>'`.
         : await withChatPhase(`job:${job.name}`, () => handler(context as MinionJobContext));
 
+      // A timeout/cancel/lease-loss can race the handler's final await. Never
+      // report success after the worker-owned signal has fired, even when the
+      // handler returned a nominal result.
+      abort.signal.throwIfAborted();
+
       // The child spawned and ran — the spawn path is healthy again.
       this._consecutiveChildSpawnFailures = 0;
 

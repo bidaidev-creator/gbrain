@@ -12,7 +12,9 @@ import { clampSearchLimit } from '../engine.ts';
 import type { Page, PageType } from '../types.ts';
 import { importFromContent } from '../import-file.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
-import { writePageThrough, type WriteThroughResult } from '../write-through.ts';
+import { writePageThrough, writePageThroughWhileLocked, type WriteThroughResult } from '../write-through.ts';
+import { withPageLock } from '../page-lock.ts';
+import { validateSlug } from '../utils.ts';
 import { extractPageLinks, isAutoLinkEnabled, isAutoTimelineEnabled, isGlobalBasenameEnabled, parseTimelineEntries, makeResolver, type UnresolvedFrontmatterRef } from '../link-extraction.ts';
 // #3190: pack-aware link typing on the put_page auto-link path.
 import { loadActivePackForLocalEngine } from '../schema-pack/best-effort.ts';
@@ -322,7 +324,7 @@ const fetch_page: Operation = {
   cliHints: { name: 'fetch', positional: ['id'] },
 };
 
-const put_page: Operation = {
+const put_page_unlocked: Operation = {
   name: 'put_page',
   description: 'Write/update a page (markdown with frontmatter). Chunks, embeds, reconciles tags, and (when auto_link/auto_timeline are enabled) extracts + reconciles graph links and timeline entries. Remote (MCP) callers: body wikilinks are NOT reconciled into the graph — auto_link/auto_timeline are skipped for untrusted writers (response reports auto_links: {skipped: "remote"}); use local capture/put_page for link extraction. For large content on Windows (pipe-buffer limit ~45KB) or any file-as-input workflow, use `gbrain capture --file PATH --slug SLUG` — capture reads the file as a Buffer with a binary-NUL guard and adds provenance write-through (v0.39.3.0).',
   params: {
@@ -342,7 +344,7 @@ const put_page: Operation = {
   mutating: true,
   scope: 'write',
   handler: async (ctx, p) => {
-    const slug = p.slug as string;
+    const slug = validateSlug(p.slug as string);
 
     // v0.39.3.0 CV6 trust gate for provenance write-through (WARN-8).
     // Only trusted LOCAL callers (ctx.remote === false — capture CLI,
@@ -545,7 +547,10 @@ const put_page: Operation = {
       // Shared canonical write-through (also used by `gbrain brainstorm/lsd
       // --save`). Renders the file from the saved DB row and writes it
       // atomically; never throws (failures land in skipped/error).
-      writeThrough = await writePageThrough(ctx.engine, result.slug, {
+      const writePage = result.slug === slug
+        ? writePageThroughWhileLocked
+        : writePageThrough;
+      writeThrough = await writePage(ctx.engine, result.slug, {
         sourceId,
         frontmatterOverrides: {
           ingested_via: provenanceVia,
@@ -833,6 +838,25 @@ const put_page: Operation = {
     };
   },
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },
+};
+
+// Acquire the source-qualified page lock before the DB mutation, not merely
+// before its filesystem projection. Otherwise a fence writer can commit
+// between importFromContent and write-through and then be overwritten by the
+// stale row render. The same-slug write-through path above uses the explicit
+// already-locked helper; a rare dedup-to-another-slug result acquires that
+// resolved page's own lock normally.
+const put_page: Operation = {
+  ...put_page_unlocked,
+  handler: async (ctx, p) => {
+    if (ctx.dryRun) return put_page_unlocked.handler(ctx, p);
+    const slug = validateSlug(p.slug as string);
+    return withPageLock(
+      slug,
+      () => put_page_unlocked.handler(ctx, p),
+      { sourceId: ctx.sourceId ?? 'default' },
+    );
+  },
 };
 
 // v0.31.2: isFactsBackstopEligible moved to src/core/facts/eligibility.ts

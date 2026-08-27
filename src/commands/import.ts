@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { isAbsolute, join, relative, resolve, sep } from 'path';
 import { cpus, totalmem } from 'os';
 import type { BrainEngine } from '../core/engine.ts';
-import { importFile, importImageFile, isImageFilePath } from '../core/import-file.ts';
+import { importFile, importImageFile, isImageFilePath, replayCanonicalFile } from '../core/import-file.ts';
 import { loadConfig, gbrainPath } from '../core/config.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
@@ -202,6 +202,7 @@ export async function runImport(
   const noEmbed = args.includes('--no-embed');
   const allowNoncanonicalRoot = args.includes('--allow-noncanonical-root');
   const fresh = args.includes('--fresh');
+  const trustedCanonicalReplay = args.includes('--trusted-canonical-replay');
   const jsonOutput = args.includes('--json');
   // #3969: opt back into per-poll ingest_log rows (default: no-op runs skip the write).
   const logNoop = args.includes('--log-noop');
@@ -331,7 +332,7 @@ export async function runImport(
   const dirArg = args.find((a, i) => !a.startsWith('--') && !flagValues.has(i));
 
   if (!dirArg) {
-    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--source-id <id>] [--include-gitignored] [--allow-noncanonical-root] [--json]');
+    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--source-id <id>] [--include-gitignored] [--allow-noncanonical-root] [--trusted-canonical-replay] [--json]');
     throw new ImportAbortError('no import directory given');
   }
   // #1728: capture the import target ONCE as an absolute real path. Every
@@ -507,7 +508,9 @@ export async function runImport(
       // unreachable when the gate is off; defense-in-depth check anyway.
       const result = isImageFilePath(relativePath) && process.env.GBRAIN_EMBEDDING_MULTIMODAL === 'true'
         ? await importImageFile(eng, filePath, importRelPath, { noEmbed, sourceId })
-        : await importFile(eng, filePath, importRelPath, { noEmbed, sourceId, activePack: importActivePack });
+        : trustedCanonicalReplay
+          ? await replayCanonicalFile(eng, filePath, importRelPath, { noEmbed, sourceId, activePack: importActivePack })
+          : await importFile(eng, filePath, importRelPath, { noEmbed, sourceId, activePack: importActivePack });
       noteTypeWarning((result as { type_warning?: Parameters<typeof noteTypeWarning>[0] }).type_warning);
       const _fileMs = Date.now() - _fileT0;
       if (_fileMs > 5000) {

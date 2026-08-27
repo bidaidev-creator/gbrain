@@ -22,9 +22,10 @@ export interface PgliteFactsDeps {
 export async function insertFact(
   deps: PgliteFactsDeps,
     input: NewFact,
-    ctx: { source_id: string; supersedeId?: number },
+    ctx: { source_id: string; supersedeId?: number; idempotency?: 'exact-active' },
   ): Promise<{ id: number; status: FactInsertStatus }> {
-    const validFrom = input.valid_from ?? new Date();
+    const requestedValidFrom = input.valid_from ?? null;
+    const validFrom = requestedValidFrom ?? new Date();
     const validUntil = input.valid_until ?? null;
     const kind = input.kind ?? 'fact';
     const visibility = input.visibility ?? 'private';
@@ -84,32 +85,60 @@ export async function insertFact(
       return { id: result, status: 'superseded' };
     }
 
-    const ins = await deps.db.query<{ id: number }>(
-      embedStr === null
-        ? `INSERT INTO facts (
-             source_id, entity_slug, fact, kind, visibility, notability, context,
-             valid_from, valid_until, source, source_session, confidence,
-             embedding, embedded_at,
-             claim_metric, claim_value, claim_unit, claim_period, origin_profile
-           ) VALUES (
-             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-             NULL, NULL,
-             $13, $14, $15, $16, $17
-           ) RETURNING id`
-        : `INSERT INTO facts (
-             source_id, entity_slug, fact, kind, visibility, notability, context,
-             valid_from, valid_until, source, source_session, confidence,
-             embedding, embedded_at,
-             claim_metric, claim_value, claim_unit, claim_period, origin_profile
-           ) VALUES (
-             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-             $13::vector, $14,
-             $15, $16, $17, $18, $19
-           ) RETURNING id`,
-      embedStr === null
-        ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod, originProfile]
-        : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod, originProfile],
-    );
+    const insertSql = embedStr === null
+      ? `INSERT INTO facts (
+           source_id, entity_slug, fact, kind, visibility, notability, context,
+           valid_from, valid_until, source, source_session, confidence,
+           embedding, embedded_at,
+           claim_metric, claim_value, claim_unit, claim_period, origin_profile
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
+           NULL, NULL,
+           $13, $14, $15, $16, $17
+         ) RETURNING id`
+      : `INSERT INTO facts (
+           source_id, entity_slug, fact, kind, visibility, notability, context,
+           valid_from, valid_until, source, source_session, confidence,
+           embedding, embedded_at,
+           claim_metric, claim_value, claim_unit, claim_period, origin_profile
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
+           $13::vector, $14,
+           $15, $16, $17, $18, $19
+         ) RETURNING id`;
+    const insertParams = embedStr === null
+      ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod, originProfile]
+      : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod, originProfile];
+
+    if (ctx.idempotency === 'exact-active') {
+      return deps.db.transaction(async (tx) => {
+        const prior = await tx.query<{ id: number }>(
+          `SELECT id FROM facts
+            WHERE source_id = $1 AND fact = $2 AND kind = $3
+              AND entity_slug IS NOT DISTINCT FROM $4
+              AND visibility = $5 AND notability = $6
+              AND context IS NOT DISTINCT FROM $7
+              AND source IS NOT DISTINCT FROM $8
+              AND source_session IS NOT DISTINCT FROM $9
+              AND origin_profile IS NOT DISTINCT FROM $10
+              AND ($11::timestamptz IS NULL OR valid_from = $11)
+              AND valid_until IS NOT DISTINCT FROM $12
+              AND confidence = $13
+              AND claim_metric IS NOT DISTINCT FROM $14
+              AND claim_value IS NOT DISTINCT FROM $15
+              AND claim_unit IS NOT DISTINCT FROM $16
+              AND claim_period IS NOT DISTINCT FROM $17
+              AND expired_at IS NULL
+            ORDER BY id ASC LIMIT 1`,
+          [ctx.source_id, input.fact, kind, entitySlug, visibility, notability, context, input.source ?? null, sourceSession, originProfile, requestedValidFrom, validUntil, confidence, claimMetric, claimValue, claimUnit, claimPeriod],
+        );
+        if (prior.rows[0]) return { id: prior.rows[0].id, status: 'duplicate' as const };
+        const ins = await tx.query<{ id: number }>(insertSql, insertParams);
+        return { id: ins.rows[0].id, status: 'inserted' as const };
+      });
+    }
+
+    const ins = await deps.db.query<{ id: number }>(insertSql, insertParams);
     return { id: ins.rows[0].id, status: 'inserted' };
   }
 
@@ -127,7 +156,10 @@ export async function insertFacts(
   deps: PgliteFactsDeps,
     rows: Array<NewFact & { row_num: number; source_markdown_slug: string; superseded_by_row?: number }>,
     ctx: { source_id: string },
-    opts?: { deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean } },
+    opts?: {
+      deleteForPageFirst?: { slug: string; excludeSourcePrefixes?: string[]; preserveExpiredLegacy?: boolean };
+      originProfileAuthority?: 'trusted-job';
+    },
   ): Promise<{ inserted: number; ids: number[]; warnings: string[]; deleted: number }> {
     if (rows.length === 0) return { inserted: 0, ids: [], warnings: [], deleted: 0 };
 
@@ -206,6 +238,27 @@ export async function insertFacts(
         // slots by one. Order of named slots stays stable across both
         // branches: expired_at, embedded_at, row_num, source_markdown_slug,
         // claim_metric, claim_value, claim_unit, claim_period, event_type.
+        const preserveTrustedJobOrigin =
+          opts?.originProfileAuthority === 'trusted-job' && originProfile !== null;
+        // The trusted-job lane temporarily inserts with a NULL page slug so
+        // migration-143's page-origin trigger cannot replace the immutable
+        // enqueue-time profile. Preserve the ordinary v51 ON CONFLICT
+        // idempotency before entering that temporary keyspace. This lane is
+        // called by writeFactsToFence while the source-aware page lock is held,
+        // so the preflight and insert are serialized with competing page jobs.
+        if (preserveTrustedJobOrigin) {
+          const existing = await tx.query<{ id: number }>(
+            `SELECT id FROM facts
+               WHERE source_id = $1 AND source_markdown_slug = $2 AND row_num = $3
+               LIMIT 1`,
+            [ctx.source_id, input.source_markdown_slug, input.row_num],
+          );
+          if (existing.rows[0]) {
+            rowIds.push(null);
+            continue;
+          }
+        }
+        const insertSourceMarkdownSlug = preserveTrustedJobOrigin ? null : input.source_markdown_slug;
         const ins = await tx.query<{ id: number }>(
           embedStr === null
             ? `INSERT INTO facts (
@@ -245,11 +298,17 @@ export async function insertFacts(
                DO NOTHING
                RETURNING id`,
           embedStr === null
-            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile]
-            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embedStr, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile],
+            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embeddedAt, input.row_num, insertSourceMarkdownSlug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile]
+            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embedStr, embeddedAt, input.row_num, insertSourceMarkdownSlug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile],
         );
         if (ins.rows[0]) out.push(ins.rows[0].id);
         rowIds.push(ins.rows[0] ? Number(ins.rows[0].id) : null);
+        if (ins.rows[0] && preserveTrustedJobOrigin) {
+          await tx.query(
+            'UPDATE facts SET source_markdown_slug = $1 WHERE id = $2',
+            [input.source_markdown_slug, Number(ins.rows[0].id)],
+          );
+        }
       }
 
       // v0.46 (#3014) — second pass: resolve `superseded by #N` page-local

@@ -200,6 +200,49 @@ Legit content.
     expect(result.slug).toBe('people/alice-smith');
   });
 
+  test('sealed root-MCP exception rejects filename and namespace spoofing', async () => {
+    const cases = [
+      { relativePath: 'mcp/pages/artifact-name.md', declared: 'victim-page' },
+      { relativePath: 'notes/artifact-name.md', declared: 'artifact-name' },
+      { relativePath: 'mcp/pages/nested/artifact-name.md', declared: 'artifact-name' },
+    ];
+    for (const [index, fixture] of cases.entries()) {
+      const filePath = join(TMP, `mcp-spoof-${index}.md`);
+      writeFileSync(filePath, `---\ntype: concept\ntitle: Spoof\nslug: ${fixture.declared}\n---\n\nbody\n`);
+      const engine = mockEngine();
+
+      const result = await importFile(engine, filePath, fixture.relativePath, { noEmbed: true });
+
+      expect(result.status).toBe('skipped');
+      expect(result.error).toContain('does not match path-derived slug');
+      expect((engine as any)._calls).toHaveLength(0);
+    }
+  });
+
+  test('sealed root-MCP artifact cannot overwrite a non-MCP root page', async () => {
+    const slug = 'victim-root-page';
+    const filePath = join(TMP, 'mcp-local-page-hijack.md');
+    writeFileSync(filePath, `---\ntype: concept\ntitle: Spoof\nslug: ${slug}\n---\n\nattacker body\n`);
+    const engine = mockEngine({
+      getPage: async (candidate: string) => candidate === slug ? {
+        slug,
+        source_id: 'default',
+        source_kind: 'local:capture',
+        source_path: `${slug}.md`,
+        content_hash: 'existing',
+        title: 'Victim',
+        type: 'concept',
+        frontmatter: {},
+      } : null,
+    });
+
+    const result = await importFile(engine, filePath, `mcp/pages/${slug}.md`, { noEmbed: true });
+
+    expect(result.status).toBe('skipped');
+    expect(result.error).toContain('not an MCP-owned page');
+    expect((engine as any)._calls).toHaveLength(0);
+  });
+
   test('uses path-derived slug when no frontmatter slug is set', async () => {
     // The common case: no frontmatter.slug, so the path determines the slug.
     const filePath = join(TMP, 'concept-path.md');

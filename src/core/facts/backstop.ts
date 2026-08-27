@@ -49,6 +49,8 @@ export interface FactsBackstopCtx {
   sessionId: string | null;
   /** Trusted first-writer profile, persisted outside mutable job JSON. */
   originProfile?: string;
+  /** The durable worker owns this persisted attribution across page recreation. */
+  originProfileAuthority?: 'trusted-job';
   /**
    * Provenance source string written into facts.source. Stable values:
    *   - 'sync:import'        — git sync post-import hook
@@ -568,9 +570,7 @@ async function runPipelineBodyInner(
   const { cosineSimilarity } = await import('./classify.ts');
   const { writeFactsToFence, lookupSourceLocalPath } = await import('./fence-write.ts');
 
-  if (abortSignal?.aborted) {
-    return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], entity_slugs: [] };
-  }
+  abortSignal?.throwIfAborted();
 
   const filter = ctx.notabilityFilter ?? 'all';
   const notabilityAdmission = filter === 'high-only'
@@ -633,7 +633,7 @@ async function runPipelineBodyInner(
   const survived: SurvivedFact[] = [];
 
   for (const f of facts) {
-    if (abortSignal?.aborted) break;
+    abortSignal?.throwIfAborted();
 
     // D4: notability filter applied post-extraction, pre-insert.
     if (filter === 'high-only' && f.notability !== 'high') continue;
@@ -727,6 +727,7 @@ async function runPipelineBodyInner(
   }
 
   for (const { f, resolvedSlug } of legacyBucket) {
+    abortSignal?.throwIfAborted();
     const newFact: NewFact = {
       fact: f.fact,
       kind: f.kind,
@@ -742,7 +743,8 @@ async function runPipelineBodyInner(
       valid_from: f.valid_from ?? ctx.validFrom,
       context: ctx.sourceSlug ?? null,
     };
-    const result = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: legacy DB-only fallback for unparented / thin-client facts (no entity page to fence onto)
+    const result = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId, idempotency: 'exact-active' }); // gbrain-allow-direct-insert: legacy DB-only fallback for unparented / thin-client facts (no entity page to fence onto)
+    abortSignal?.throwIfAborted();
     fact_ids.push(result.id);
     if (result.status === 'inserted') inserted += 1;
     else if ((result.status as FactInsertStatus) === 'duplicate') duplicate += 1;
@@ -759,7 +761,7 @@ async function runPipelineBodyInner(
   // page lock, stub-create, atomic .tmp+parse+rename, and the
   // engine.insertFacts batch.
   for (const [slug, group] of byEntity) {
-    if (abortSignal?.aborted) break;
+    abortSignal?.throwIfAborted();
 
     const inputFacts = group.map(({ f }) => ({
       fact: f.fact,
@@ -777,6 +779,7 @@ async function runPipelineBodyInner(
       embedding: f.embedding ?? null,
       sessionId: f.source_session ?? null,
       originProfile: ctx.originProfile,
+      originProfileAuthority: ctx.originProfileAuthority,
     }));
 
     const result = await writeFactsToFence(
@@ -789,6 +792,7 @@ async function runPipelineBodyInner(
         expectedFileSha256: input.expectedFileSha256,
       },
       inputFacts,
+      abortSignal,
     );
 
     if (result.staleAtCommit) {
@@ -811,6 +815,7 @@ async function runPipelineBodyInner(
       // aren't dropped — the slug stays attached but no markdown
       // file is created.
       for (const { f } of group) {
+        abortSignal?.throwIfAborted();
         const newFact: NewFact = {
           fact: f.fact,
           kind: f.kind,
@@ -826,7 +831,8 @@ async function runPipelineBodyInner(
           valid_from: f.valid_from ?? ctx.validFrom,
           context: ctx.sourceSlug ?? null,
         };
-        const legacyResult = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: stub-guard / unresolvable-target fallback (no fenceable page or usable tree)
+        const legacyResult = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId, idempotency: 'exact-active' }); // gbrain-allow-direct-insert: stub-guard / unresolvable-target fallback (no fenceable page or usable tree)
+        abortSignal?.throwIfAborted();
         fact_ids.push(legacyResult.id);
         if (legacyResult.status === 'inserted') inserted += 1;
         else if ((legacyResult.status as FactInsertStatus) === 'duplicate') duplicate += 1;
@@ -844,6 +850,7 @@ async function runPipelineBodyInner(
         `[facts] writeFactsToFence returned legacyFallback for slug=${slug} despite localPath being set — routing to DB-only inserts.`,
       );
       for (const { f } of group) {
+        abortSignal?.throwIfAborted();
         const newFact: NewFact = {
           fact: f.fact,
           kind: f.kind,
@@ -859,7 +866,8 @@ async function runPipelineBodyInner(
           valid_from: f.valid_from ?? ctx.validFrom,
           context: ctx.sourceSlug ?? null,
         };
-        const legacyResult = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId }); // gbrain-allow-direct-insert: DB-only fallback when the fence lane declined the write (write_through opt-out race / localPath echo)
+        const legacyResult = await ctx.engine.insertFact(newFact, { source_id: ctx.sourceId, idempotency: 'exact-active' }); // gbrain-allow-direct-insert: DB-only fallback when the fence lane declined the write (write_through opt-out race / localPath echo)
+        abortSignal?.throwIfAborted();
         fact_ids.push(legacyResult.id);
         if (legacyResult.status === 'inserted') inserted += 1;
         else if ((legacyResult.status as FactInsertStatus) === 'duplicate') duplicate += 1;

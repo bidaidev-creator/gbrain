@@ -42,6 +42,10 @@ import { gbrainPath } from './config.ts';
 import { validateSlug } from './utils.ts';
 
 const LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes — matches eng-review fold spec
+// Reaper guards cover only synchronous filesystem calls, but use the same
+// conservative lease as page locks so a paused live reclaimer is never stolen.
+// A crashed reclaimer therefore causes bounded delay, not a permanent wedge.
+const REAPER_GUARD_TTL_MS = LOCK_TTL_MS;
 
 export interface PageLockHandle {
   /** Release the lock if we still hold it. Idempotent. */
@@ -61,6 +65,12 @@ export interface AcquirePageLockOpts {
   lockRoot?: string;
   /** Optional source coordinate so equal slugs in different sources do not contend. */
   sourceId?: string;
+  /**
+   * Heartbeat cadence used by withPageLock. Defaults to one third of the
+   * five-minute lease. Exposed so short-TTL adversarial tests can exercise
+   * renewal without sleeping for minutes; acquirePageLock itself ignores it.
+   */
+  heartbeatMs?: number;
 }
 
 function lockPathFor(slug: string, lockRoot?: string, sourceId?: string): string {
@@ -78,47 +88,7 @@ function tokenOf(content: string): string {
   return content.trim().split('\n')[2] ?? '';
 }
 
-function tryAcquireOnce(slug: string, lockPath: string): PageLockHandle | null {
-  const dir = join(lockPath, '..');
-  mkdirSync(dir, { recursive: true });
-  const pid = process.pid;
-  // Namespace-stable per-acquire identity. Release/refresh ownership keys on
-  // this, never on the PID (#2840: PIDs collide across PID namespaces).
-  const token = randomUUID();
-
-  if (existsSync(lockPath)) {
-    try {
-      const st = statSync(lockPath);
-      const ageMs = Date.now() - st.mtimeMs;
-      // Liveness = heartbeat recency ONLY. Do not consult PID liveness:
-      // kill(pid, 0) answers "does this PID exist in MY namespace", which is
-      // the wrong question for a lockfile on a volume shared across
-      // containers — a live foreign holder is ESRCH here and would be
-      // stolen while it works (#2840).
-      if (ageMs < LOCK_TTL_MS) {
-        return null; // live holder (heartbeat within TTL)
-      }
-      // Stale (holder stopped heartbeating for a full TTL) — remove it, then
-      // race for the exclusive create below. Two reclaimers can both unlink,
-      // but only ONE wins the 'wx' open; the pre-fix
-      // existsSync→writeFileSync sequence let both "acquire" (adversarial
-      // finding — the loser silently lost its writes).
-      try { unlinkSync(lockPath); } catch { /* already gone */ }
-    } catch {
-      // Stat error → lockfile vanished mid-check (holder released) or is
-      // unreadable; fall through to the exclusive create, which decides.
-    }
-  }
-
-  // Exclusive create: mutual exclusion comes from O_EXCL, not from the
-  // (racy) existence check above. Losing the create race = lock not held.
-  try {
-    writeFileSync(lockPath, `${pid}\n${new Date().toISOString()}\n${token}\n`, { flag: 'wx' });
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null;
-    throw e;
-  }
-
+function makeHandle(slug: string, lockPath: string, pid: number, token: string): PageLockHandle {
   return {
     slug,
     refresh: async () => {
@@ -141,6 +111,114 @@ function tryAcquireOnce(slug: string, lockPath: string): PageLockHandle | null {
       }
     },
   };
+}
+
+function createOwnedLock(slug: string, lockPath: string, pid: number, token: string): PageLockHandle | null {
+  try {
+    writeFileSync(lockPath, `${pid}\n${new Date().toISOString()}\n${token}\n`, { flag: 'wx' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'EEXIST') return null;
+    throw e;
+  }
+  return makeHandle(slug, lockPath, pid, token);
+}
+
+function acquireReaperGuard(guardPath: string, pid: number, token: string): boolean {
+  const content = `${pid}\n${new Date().toISOString()}\n${token}\n`;
+  const create = (): boolean => {
+    try {
+      writeFileSync(guardPath, content, { flag: 'wx' });
+      return true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw e;
+    }
+  };
+  if (create()) return true;
+
+  // A guard can survive process death. Reap only an unchanged guard whose own
+  // lease expired; fresh guards always win. The guarded page generation is
+  // checked again below before any page lock is removed.
+  try {
+    const observed = readFileSync(guardPath, 'utf-8');
+    if (Date.now() - statSync(guardPath).mtimeMs < REAPER_GUARD_TTL_MS) return false;
+    if (readFileSync(guardPath, 'utf-8') !== observed) return false;
+    if (Date.now() - statSync(guardPath).mtimeMs < REAPER_GUARD_TTL_MS) return false;
+    unlinkSync(guardPath);
+  } catch {
+    return false;
+  }
+  return create();
+}
+
+/**
+ * Serialize stale takeover by the exact observed lease generation. The winner
+ * re-reads that generation while holding the guard, replaces it, and creates
+ * its new lease before releasing the guard. A delayed observer can therefore
+ * never unlink the fresh winner it did not originally inspect.
+ */
+function tryReclaimStaleLock(
+  slug: string,
+  lockPath: string,
+  observedContent: string,
+  pid: number,
+  token: string,
+): PageLockHandle | null {
+  const generation = createHash('sha256').update(observedContent).digest('hex');
+  const guardPath = `${lockPath}.reap-${generation}`;
+  if (!acquireReaperGuard(guardPath, pid, token)) return null;
+
+  try {
+    let currentContent: string;
+    let currentAgeMs: number;
+    try {
+      currentContent = readFileSync(lockPath, 'utf-8');
+      currentAgeMs = Date.now() - statSync(lockPath).mtimeMs;
+    } catch {
+      return null;
+    }
+    if (currentContent !== observedContent || currentAgeMs < LOCK_TTL_MS) return null;
+    try { unlinkSync(lockPath); } catch { return null; }
+    return createOwnedLock(slug, lockPath, pid, token);
+  } finally {
+    try { unlinkSync(guardPath); } catch { /* already gone */ }
+  }
+}
+
+/** Test seam for a delayed stale-generation observer. */
+export function __tryReclaimStalePageLockForTests(
+  slug: string,
+  lockPath: string,
+  observedContent: string,
+): PageLockHandle | null {
+  return tryReclaimStaleLock(slug, lockPath, observedContent, process.pid, randomUUID());
+}
+
+function tryAcquireOnce(slug: string, lockPath: string): PageLockHandle | null {
+  const dir = join(lockPath, '..');
+  mkdirSync(dir, { recursive: true });
+  const pid = process.pid;
+  // Namespace-stable per-acquire identity. Release/refresh ownership keys on
+  // this, never on the PID (#2840: PIDs collide across PID namespaces).
+  const token = randomUUID();
+
+  if (existsSync(lockPath)) {
+    try {
+      const observedContent = readFileSync(lockPath, 'utf-8');
+      const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+      // Liveness = heartbeat recency ONLY. Do not consult PID liveness:
+      // kill(pid, 0) answers "does this PID exist in MY namespace", which is
+      // the wrong question for a lockfile on a volume shared across
+      // containers — a live foreign holder is ESRCH here and would be
+      // stolen while it works (#2840).
+      if (ageMs < LOCK_TTL_MS) return null;
+      return tryReclaimStaleLock(slug, lockPath, observedContent, pid, token);
+    } catch {
+      // The lock vanished mid-check; the exclusive create below decides.
+    }
+  }
+
+  return createOwnedLock(slug, lockPath, pid, token);
 }
 
 /**
@@ -169,6 +247,18 @@ export async function acquirePageLock(
   return null;
 }
 
+/** Keep a manually acquired lock leased across an async critical section. */
+export function startPageLockHeartbeat(
+  handle: PageLockHandle,
+  heartbeatMs = Math.floor(LOCK_TTL_MS / 3),
+): () => void {
+  const heartbeat = setInterval(() => {
+    void handle.refresh();
+  }, Math.max(1, heartbeatMs));
+  heartbeat.unref?.();
+  return () => clearInterval(heartbeat);
+}
+
 /**
  * Convenience wrapper: acquire, run fn, release. Throws if the lock
  * cannot be acquired within the timeout.
@@ -182,9 +272,11 @@ export async function withPageLock<T>(
   if (!handle) {
     throw new Error(`acquirePageLock: could not acquire lock for slug "${slug}" within ${opts.timeoutMs ?? 30_000}ms`);
   }
+  const stopHeartbeat = startPageLockHeartbeat(handle, opts.heartbeatMs);
   try {
     return await fn();
   } finally {
+    stopHeartbeat();
     await handle.release();
   }
 }

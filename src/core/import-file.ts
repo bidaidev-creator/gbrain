@@ -6,7 +6,7 @@ import { parseMarkdown } from './markdown.ts';
 import { classifyStoredType } from './schema-pack/type-usage.ts';
 import { chunkText } from './chunkers/recursive.ts';
 import { resolveMaxChunkTokens } from './embedding-input-limit.ts';
-import { chunkCodeText, chunkCodeTextFull, detectCodeLanguage, CHUNKER_VERSION } from './chunkers/code.ts';
+import { chunkCodeTextFull, detectCodeLanguage, CHUNKER_VERSION } from './chunkers/code.ts';
 import { findChunkForOffset } from './chunkers/edge-extractor.ts';
 import { planEmbeddingReuse } from './embed-reuse.ts';
 import { extractCodeRefs, imageOfCandidates } from './link-extraction.ts';
@@ -49,66 +49,9 @@ import { computeCorpusGeneration, loadSourceRow } from './contextual-retrieval-s
 import { DEFAULT_SYNOPSIS_MODEL } from './page-summary.ts';
 import { runGuardrails } from './guardrails.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, parseFactsFence, renderFactsTable, restoreHiddenFactRows, factsGapWarning } from './facts-fence.ts';
-import { scanFencedBlocks, MAX_FENCES_PER_PAGE } from './fence-scan.ts';
-
-/**
- * v0.20.0 Cathedral II Layer 8 D2 — markdown fence extraction helper.
- *
- * Roughly 40% of gbrain's brain is docs/guides/architecture notes with
- * substantial inline code. In v0.19.0 those fenced code blocks chunk as
- * prose, so querying "how do we import from engine" ranks paragraphs
- * ABOUT the import above the actual import example. D2 scans the body for
- * fenced code blocks (linear line scanner as of #2862 — formerly a
- * marked.lexer walk, which was quadratic on autolink-dense text), extracts
- * each fence with a known language tag, chunks the content via the code
- * chunker (so a TS fence gets TS-aware chunking), and persists those as
- * extra chunks on the parent markdown page with `chunk_source='fenced_code'`.
- *
- * Fence tag → pseudo-extension map. We don't need a full file extension
- * because chunkCodeText only calls detectCodeLanguage to pick a grammar;
- * a recognized extension gets the right grammar loaded, that's all.
- * Unknown tags return null → fence is skipped (no synthetic chunk).
- */
-const FENCE_TAG_TO_PSEUDO_PATH: Record<string, string> = {
-  ts: 'fence.ts', typescript: 'fence.ts',
-  tsx: 'fence.tsx',
-  js: 'fence.js', javascript: 'fence.js',
-  jsx: 'fence.jsx',
-  py: 'fence.py', python: 'fence.py',
-  rb: 'fence.rb', ruby: 'fence.rb',
-  go: 'fence.go', golang: 'fence.go',
-  rs: 'fence.rs', rust: 'fence.rs',
-  java: 'fence.java',
-  'c#': 'fence.cs', cs: 'fence.cs', csharp: 'fence.cs',
-  cpp: 'fence.cpp', 'c++': 'fence.cpp',
-  c: 'fence.c',
-  php: 'fence.php',
-  swift: 'fence.swift',
-  kt: 'fence.kt', kotlin: 'fence.kt',
-  scala: 'fence.scala',
-  lua: 'fence.lua',
-  ex: 'fence.ex', elixir: 'fence.ex',
-  elm: 'fence.elm',
-  ml: 'fence.ml', ocaml: 'fence.ml',
-  dart: 'fence.dart',
-  zig: 'fence.zig',
-  sol: 'fence.sol', solidity: 'fence.sol',
-  sh: 'fence.sh', bash: 'fence.sh', shell: 'fence.sh', zsh: 'fence.sh',
-  css: 'fence.css',
-  html: 'fence.html',
-  vue: 'fence.vue',
-  json: 'fence.json',
-  yaml: 'fence.yaml', yml: 'fence.yaml',
-  toml: 'fence.toml',
-};
-
-function fenceTagToPseudoPath(lang: string | undefined): string | null {
-  if (!lang) return null;
-  return FENCE_TAG_TO_PSEUDO_PATH[lang.toLowerCase().trim()] ?? null;
-}
-
-// MAX_FENCES_PER_PAGE (fence-bomb DOS cap, GBRAIN_MAX_FENCES_PER_PAGE env
-// override) moved to fence-scan.ts with the #2862 linear scanner.
+import { normalizeOriginProfile } from './origin-profile.ts';
+import { extractFencedChunks } from './import-file-fences.ts';
+import { classifySealedRootMcpRestore, sealedRootMcpDeniedResult } from './import-file-authority.ts';
 
 function replaceOrAppendFactsFence(body: string, fenceBlock: string): string {
   const beginIdx = body.indexOf(FACTS_FENCE_BEGIN);
@@ -161,66 +104,6 @@ function mergeHiddenFactRowsIntoBody(
   const gapWarning = factsGapWarning(slug, incomingFacts, existingFacts, false);
   if (gapWarning) console.warn(gapWarning);
   return incomingBody;
-}
-
-/**
- * Extract recognizable code fences via the linear scanner in fence-scan.ts
- * (#2862 — formerly a `marked.lexer` walk, which was quadratic on
- * autolink-dense text under bun). Returns one ChunkInput per fence whose
- * language tag maps to a grammar the chunker understands. Unknown tags +
- * empty fences are skipped. Per-fence try/catch: one malformed fence doesn't
- * abort the page import.
- */
-async function extractFencedChunks(
-  markdown: string,
-  startChunkIndex: number,
-): Promise<ChunkInput[]> {
-  const out: ChunkInput[] = [];
-  // Fast path: most pages (prose, tables, converted docs) contain no code
-  // fence at all, so there is nothing for this function to extract — skip
-  // even the line split when no fence marker (``` or ~~~) is present.
-  // The `\r` in the line-start class mirrors the scanner's `\r\n|\r → \n`
-  // line splitting, so CR/CRLF-only documents don't lose a real fence.
-  if (!/(^|[\r\n])[ \t]{0,3}(```|~~~)/.test(markdown)) return out;
-
-  const { fences, capped } = scanFencedBlocks(markdown);
-  if (capped) {
-    console.warn(
-      `[gbrain] markdown fence cap hit (${MAX_FENCES_PER_PAGE} fences/page); skipping additional fences. ` +
-      `Override via GBRAIN_MAX_FENCES_PER_PAGE env var.`,
-    );
-  }
-
-  let indexOffset = 0;
-  for (const fence of fences) {
-    const text = fence.text.trim();
-    if (!text) continue;
-    const pseudoPath = fenceTagToPseudoPath(fence.lang);
-    if (!pseudoPath) continue; // unknown or missing lang tag → prose fallback
-    const lang = detectCodeLanguage(pseudoPath);
-    if (!lang) continue;
-    try {
-      const chunks = await chunkCodeText(text, pseudoPath);
-      for (const c of chunks) {
-        out.push({
-          chunk_index: startChunkIndex + indexOffset++,
-          chunk_text: c.text,
-          chunk_source: 'fenced_code',
-          language: c.metadata.language,
-          symbol_name: c.metadata.symbolName || undefined,
-          symbol_type: c.metadata.symbolType,
-          start_line: c.metadata.startLine,
-          end_line: c.metadata.endLine,
-        });
-      }
-    } catch (e: unknown) {
-      // One fence failing shouldn't sink the page. Log + continue.
-      console.warn(
-        `[gbrain] fence extraction failed for lang=${fence.lang}: ${e instanceof Error ? e.message : String(e)}`,
-      );
-    }
-  }
-  return out;
 }
 
 /**
@@ -371,6 +254,7 @@ export async function importFromContent(
      * and reindex leave it unset so the guard stays armed.
      */
     allowEmptyOverwrite?: boolean;
+    pageWriteSourceKindGuard?: { expected: string; allowInsert: boolean };
   } = {},
 ): Promise<ImportResult> {
   // Normalize BEFORE any tx write: putPage lowercases via validateSlug but
@@ -942,11 +826,7 @@ export async function importFromContent(
           // the service layer.
         });
 
-  // Transaction wraps all DB writes. Every per-page tx call carries the
-  // caller's sourceId so writes target (sourceId, slug) rather than the
-  // schema DEFAULT — required for multi-source brains; harmless ('default')
-  // for single-source callers.
-  const txOpts = { sourceId: sourceId ?? 'default' };
+  const txOpts = { sourceId: sourceId ?? 'default', ...(opts.pageWriteSourceKindGuard ? { sourceKindGuard: opts.pageWriteSourceKindGuard } : {}) };
   await engine.transaction(async (tx) => {
     if (existing) await tx.createVersion(slug, txOpts);
 
@@ -1218,22 +1098,27 @@ async function verifyPageReadable(
  * `people/elon` page on the next `gbrain sync` or `gbrain import`. In shared
  * brains where PRs are mergeable, this is a silent page-hijack primitive.
  */
-export async function importFromFile(
+export interface ImportFromFileOpts {
+  noEmbed?: boolean;
+  inferFrontmatter?: boolean;
+  sourceId?: string;
+  forceRechunk?: boolean;
+  /**
+   * v0.39 T1.5: active schema pack threaded through to importFromContent so
+   * `parseMarkdown` uses pack-driven type inference. Load ONCE per command;
+   * never per file (codex perf finding #7).
+   */
+  activePack?: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string>; aliases?: ReadonlyArray<string> }> };
+}
+
+type FileImportAuthority = 'ordinary' | 'trusted-canonical-replay';
+
+async function importFromFileWithAuthority(
   engine: BrainEngine,
   filePath: string,
   relativePath: string,
-  opts: {
-    noEmbed?: boolean;
-    inferFrontmatter?: boolean;
-    sourceId?: string;
-    forceRechunk?: boolean;
-    /**
-     * v0.39 T1.5: active schema pack threaded through to importFromContent so
-     * `parseMarkdown` uses pack-driven type inference. Load ONCE per command;
-     * never per file (codex perf finding #7).
-     */
-    activePack?: { page_types: ReadonlyArray<{ name: string; path_prefixes: ReadonlyArray<string>; aliases?: ReadonlyArray<string> }> };
-  } = {},
+  opts: ImportFromFileOpts,
+  authority: FileImportAuthority,
 ): Promise<ImportResult> {
   // Defense-in-depth: reject symlinks before reading content.
   const lstat = lstatSync(filePath);
@@ -1307,6 +1192,24 @@ export async function importFromFile(
     ...(opts.activePack ? { activePack: opts.activePack } : {}),
   });
   const frontmatterError = invalidYamlFrontmatterError(parsed);
+  const rawCanonicalOrigin = parsed.frontmatter.origin_profile;
+  const replayOriginProfile = authority === 'trusted-canonical-replay'
+    ? normalizeOriginProfile(rawCanonicalOrigin)
+    : undefined;
+
+  if (
+    authority === 'trusted-canonical-replay' &&
+    rawCanonicalOrigin !== undefined &&
+    rawCanonicalOrigin !== null &&
+    replayOriginProfile === undefined
+  ) {
+    return {
+      slug: slugifyPath(relativePath),
+      status: 'skipped',
+      chunks: 0,
+      error: `Invalid canonical origin_profile in ${relativePath}`,
+    };
+  }
 
   // Enforce path-authoritative slug. parseMarkdown prefers frontmatter.slug over
   // the path-derived slug, so a mismatch here means the frontmatter is trying
@@ -1322,7 +1225,11 @@ export async function importFromFile(
   const expectedSlug = slugifyPath(relativePath);
   let resolvedSlug = expectedSlug;
   let usedFrontmatterFallback = false;
-  let fallbackReason: 'path slugified empty' | 'normalization-equivalent identity restore' =
+  let sealedRootMcpRestore = false;
+  let fallbackReason:
+    | 'path slugified empty'
+    | 'normalization-equivalent identity restore'
+    | 'sealed root-MCP identity restore' =
     'path slugified empty';
 
   if (frontmatterError) {
@@ -1355,7 +1262,18 @@ export async function importFromFile(
       };
     }
   } else if (parsed.slug !== expectedSlug) {
-    if (slugifyPath(parsed.slug) === expectedSlug) {
+    const normalizedRelativePath = relativePath.replaceAll('\\', '/');
+    const sealedRootMcpClassification = await classifySealedRootMcpRestore(engine, parsed.slug, normalizedRelativePath, opts.sourceId ?? 'default', authority === 'trusted-canonical-replay');
+    if (sealedRootMcpClassification === 'denied') return sealedRootMcpDeniedResult(expectedSlug, parsed.slug, normalizedRelativePath);
+    if (sealedRootMcpClassification === 'allowed') {
+      // writePageThrough seals root MCP pages under mcp/pages. Ordinary sync
+      // requires an existing server-stamped owner; fresh-DB restore requires
+      // trusted canonical replay, while filename/slug equality stays mandatory.
+      resolvedSlug = parsed.slug;
+      usedFrontmatterFallback = true;
+      sealedRootMcpRestore = true;
+      fallbackReason = 'sealed root-MCP identity restore';
+    } else if (slugifyPath(parsed.slug) === expectedSlug) {
       // #3772: normalization-equivalent — the frontmatter slug is a stored
       // identity whose slugified spelling IS the path-derived slug. Export
       // writes files at <slug>.md and stamps the original slug whenever it
@@ -1394,13 +1312,39 @@ export async function importFromFile(
   // filename `2024-03-15`.
   const fileBasename = basename(relativePath, '.md');
   return importFromContent(engine, resolvedSlug, content, {
-    ...opts,
+    ...opts, ...(fallbackReason === 'sealed root-MCP identity restore' && authority === 'trusted-canonical-replay' ? { source_kind: 'mcp:put_page', ingested_via: 'mcp:put_page' } : {}),
+    pageWriteSourceKindGuard: sealedRootMcpRestore ? { expected: 'mcp:put_page', allowInsert: authority === 'trusted-canonical-replay' } : undefined,
+    originProfile: replayOriginProfile,
     filename: fileBasename,
     sourcePath: relativePath,
     // The disk file IS the source of truth: a file the user emptied is a
     // deliberate clear, so it passes putPage's empty-overwrite guard.
     allowEmptyOverwrite: true,
   });
+}
+
+/** Ordinary local/sync import: frontmatter origin_profile is never authoritative. */
+export function importFromFile(
+  engine: BrainEngine,
+  filePath: string,
+  relativePath: string,
+  opts: ImportFromFileOpts = {},
+): Promise<ImportResult> {
+  return importFromFileWithAuthority(engine, filePath, relativePath, opts, 'ordinary');
+}
+
+/**
+ * Explicit rebuild lane for replaying canonical artifacts into a fresh DB.
+ * This is intentionally a separate API so ordinary imports cannot opt into
+ * provenance authority by accidentally forwarding a generic boolean.
+ */
+export function replayCanonicalFile(
+  engine: BrainEngine,
+  filePath: string,
+  relativePath: string,
+  opts: ImportFromFileOpts = {},
+): Promise<ImportResult> {
+  return importFromFileWithAuthority(engine, filePath, relativePath, opts, 'trusted-canonical-replay');
 }
 
 /**

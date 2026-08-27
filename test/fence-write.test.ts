@@ -101,6 +101,73 @@ function installFakeDurabilityHook(repoPath: string): void {
 }
 
 describe('writeFactsToFence — happy path', () => {
+  test('does not begin canonical or DB mutation after cancellation', async () => {
+    const slug = 'people/cancel-before-fence-commit';
+    const controller = new AbortController();
+    controller.abort(new Error('lease-lost'));
+    let caught: unknown;
+
+    try {
+      await writeFactsToFence(
+        engine,
+        { sourceId: 'default', localPath: brainDir, slug },
+        [baseInput({ fact: 'Must never land after lease loss' })],
+        controller.signal,
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('lease-lost');
+    expect(existsSync(join(brainDir, `${slug}.md`))).toBe(false);
+    const rows = await engine.executeRaw<{ count: number }>(
+      'SELECT COUNT(*)::int AS count FROM facts WHERE source_markdown_slug = $1',
+      [slug],
+    );
+    expect(Number(rows[0]?.count ?? 0)).toBe(0);
+  });
+
+  test('stops when cancellation arrives inside the locked fence path', async () => {
+    const slug = 'people/cancel-inside-fence-commit';
+    const controller = new AbortController();
+    const originalExecuteRaw = engine.executeRaw.bind(engine);
+    // Abort at the DB row-counter await: the operation already owns the page
+    // lock and has entered the fence path, but has not mutated canonical state.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (engine as any).executeRaw = async (...args: Parameters<typeof originalExecuteRaw>) => {
+      const result = await originalExecuteRaw(...args);
+      if (String(args[0]).includes('SELECT MAX(row_num)')) {
+        controller.abort(new Error('timeout-inside-fence'));
+      }
+      return result;
+    };
+    let caught: unknown;
+
+    try {
+      await writeFactsToFence(
+        engine,
+        { sourceId: 'default', localPath: brainDir, slug },
+        [baseInput({ fact: 'Must not land after in-flight timeout' })],
+        controller.signal,
+      );
+    } catch (error) {
+      caught = error;
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (engine as any).executeRaw = originalExecuteRaw;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toContain('timeout-inside-fence');
+    expect(existsSync(join(brainDir, `${slug}.md`))).toBe(false);
+    const rows = await originalExecuteRaw<{ count: number }>(
+      'SELECT COUNT(*)::int AS count FROM facts WHERE source_markdown_slug = $1',
+      [slug],
+    );
+    expect(Number(rows[0]?.count ?? 0)).toBe(0);
+  });
+
   test('persists trusted profile origin in both the fence and facts index', async () => {
     const slug = 'people/profile-origin';
     const result = await writeFactsToFence(
@@ -135,6 +202,50 @@ describe('writeFactsToFence — happy path', () => {
     expect(result.inserted).toBe(0);
     expect(readFileSync(filePath, 'utf-8')).toBe(revisionB);
   });
+
+  test('restores canonical bytes when DB insertion fails so the same revision can retry', async () => {
+    const slug = 'notes/transient-db-retry';
+    const filePath = join(brainDir, `${slug}.md`);
+    mkdirSync(join(brainDir, 'notes'), { recursive: true });
+    const originalBody = '# Transient DB retry\n';
+    writeFileSync(filePath, originalBody, 'utf-8');
+    const expectedFileSha256 = createHash('sha256').update(originalBody).digest('hex');
+    const originalInsertFacts = engine.insertFacts.bind(engine);
+    let failedOnce = false;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (engine as any).insertFacts = async (...args: Parameters<typeof originalInsertFacts>) => {
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error('simulated transient DB failure');
+      }
+      return originalInsertFacts(...args);
+    };
+
+    try {
+      await expect(writeFactsToFence(engine, {
+        sourceId: 'default', localPath: brainDir, slug,
+        requireExisting: true, expectedFileSha256,
+      }, [baseInput({ fact: 'Retryable canonical fact' })])).rejects.toThrow('simulated transient DB failure');
+
+      expect(readFileSync(filePath, 'utf-8')).toBe(originalBody);
+      const beforeRetry = await engine.executeRaw<{ count: number }>(
+        'SELECT COUNT(*)::int AS count FROM facts WHERE source_markdown_slug = $1',
+        [slug],
+      );
+      expect(Number(beforeRetry[0]?.count ?? 0)).toBe(0);
+
+      const retry = await writeFactsToFence(engine, {
+        sourceId: 'default', localPath: brainDir, slug,
+        requireExisting: true, expectedFileSha256,
+      }, [baseInput({ fact: 'Retryable canonical fact' })]);
+      expect(retry.inserted).toBe(1);
+      expect(readFileSync(filePath, 'utf-8')).toContain('Retryable canonical fact');
+    } finally {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (engine as any).insertFacts = originalInsertFacts;
+    }
+  });
+
   test('stub-creates entity page when none exists, writes fence, stamps DB', async () => {
     const result = await writeFactsToFence(
       engine,

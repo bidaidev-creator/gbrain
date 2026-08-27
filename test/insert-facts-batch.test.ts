@@ -157,6 +157,39 @@ describe('engine.insertFacts — batch insert', () => {
     expect(rows.rows.map((row: { fact: string }) => row.fact)).toEqual(['seeded', 'second', 'third']);
   });
 
+  test('trusted job origin keeps v51 duplicate inserts idempotent', async () => {
+    const slug = 'notes/trusted-origin-idempotency';
+    await engine.putPage(slug, {
+      type: 'note', title: 'Trusted origin idempotency', compiled_truth: 'body', timeline: '', frontmatter: {},
+      origin_profile: 'profile-page-current',
+    });
+    const row = fixtureFact(1, {
+      fact: 'trusted-origin-claim',
+      entity_slug: slug,
+      source_markdown_slug: slug,
+      origin_profile: 'profile-job-enqueued',
+    });
+
+    const first = await engine.insertFacts(
+      [row],
+      { source_id: 'default' },
+      { originProfileAuthority: 'trusted-job' },
+    );
+    const second = await engine.insertFacts(
+      [row],
+      { source_id: 'default' },
+      { originProfileAuthority: 'trusted-job' },
+    );
+
+    expect(first.inserted).toBe(1);
+    expect(second.inserted).toBe(0);
+    const stored = await engine.executeRaw<{ origin_profile: string | null }>(
+      'SELECT origin_profile FROM facts WHERE source_id = $1 AND source_markdown_slug = $2 AND row_num = 1',
+      ['default', slug],
+    );
+    expect(stored).toEqual([{ origin_profile: 'profile-job-enqueued' }]);
+  });
+
   test('different source_markdown_slug values DO NOT collide on the same row_num', async () => {
     // The partial UNIQUE index keys on (source_id, source_markdown_slug,
     // row_num). Two different entity pages with row_num=1 each should

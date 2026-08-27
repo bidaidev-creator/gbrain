@@ -71,7 +71,7 @@ import {
 } from './phantom-redirect.ts';
 import { embed, isAvailable } from '../ai/gateway.ts';
 import { isAborted } from '../abort-check.ts';
-import { acquirePageLock } from '../page-lock.ts';
+import { acquirePageLock, startPageLockHeartbeat } from '../page-lock.ts';
 import { isWriteThroughDisabled, resolvePageWriteTarget } from '../write-through.ts';
 
 interface ExistingPageFact {
@@ -473,6 +473,7 @@ export async function runExtractFacts(
     }
 
     let heldLock: Awaited<ReturnType<typeof acquirePageLock>> = null;
+    let stopLockHeartbeat: (() => void) | null = null;
     try {
     let body = page.compiled_truth ?? '';
     if (hasMountedCanonicalFiles) {
@@ -481,6 +482,7 @@ export async function runExtractFacts(
         result.warnings.push(`${slug}: canonical facts page lock busy at reconcile`);
         continue;
       }
+      stopLockHeartbeat = startPageLockHeartbeat(heldLock);
       const target = await resolvePageWriteTarget(engine, slug, sourceId);
       if (!target.ok || !existsSync(target.filePath)) {
         result.warnings.push(`${slug}: canonical facts source missing at reconcile`);
@@ -716,6 +718,7 @@ export async function runExtractFacts(
     // row, so push verbatim — no `${slug}: ` re-prefix.
     for (const w of inserted.warnings) result.warnings.push(w);
     } finally {
+      stopLockHeartbeat?.();
       await heldLock?.release();
     }
   }

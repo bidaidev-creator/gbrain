@@ -242,16 +242,13 @@ describe('runFactsBackstop — mode: inline', () => {
     }
   });
 
-  test('aborted before LLM call → zero counts, no throw', async () => {
+  test('aborted before LLM call → exceptional completion', async () => {
     chatStub([]);
     const ac = new AbortController();
     ac.abort();
-    const r = await runFactsBackstop(
-      meetingPage(),
-      makeCtx({ mode: 'inline', abortSignal: ac.signal }),
-    );
-    expect(r.mode).toBe('inline');
-    if (r.mode === 'inline') expect(r.inserted).toBe(0);
+    await expect(runFactsBackstop(
+      meetingPage(), makeCtx({ mode: 'inline', abortSignal: ac.signal }),
+    )).rejects.toMatchObject({ name: 'AbortError' });
   });
 });
 
@@ -494,6 +491,50 @@ describe('runFactsBackstop — sync.write_through opt-out', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (engine as any).db.query(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
       rmSync(brainDir, { recursive: true, force: true });
+    }
+  });
+
+  test('cancellation after a DB-only commit retries idempotently', async () => {
+    const { _resetWriteThroughCacheForTest } = await import('../src/core/write-through.ts');
+    await engine.setConfig('sync.write_through', 'false');
+    _resetWriteThroughCacheForTest();
+    chatStub([
+      { fact: 'durable fallback retry claim', kind: 'event', notability: 'high', entity: 'people/retry-safe' },
+    ]);
+
+    const ac = new AbortController();
+    const originalInsertFact = engine.insertFact.bind(engine);
+    let abortAfterCommit = true;
+    engine.insertFact = async (...args: Parameters<typeof engine.insertFact>) => {
+      const result = await originalInsertFact(...args);
+      if (abortAfterCommit) {
+        abortAfterCommit = false;
+        ac.abort(new Error('lease-lost-after-legacy-commit'));
+      }
+      return result;
+    };
+
+    try {
+      await expect(runFactsBackstop(
+        meetingPage(), makeCtx({ mode: 'inline', abortSignal: ac.signal }),
+      )).rejects.toThrow('lease-lost-after-legacy-commit');
+      engine.insertFact = originalInsertFact;
+
+      const retry = await runFactsBackstop(meetingPage(), makeCtx({ mode: 'inline' }));
+      expect(retry.mode).toBe('inline');
+      if (retry.mode === 'inline') {
+        expect(retry.inserted).toBe(0);
+        expect(retry.duplicate).toBe(1);
+      }
+      const rows = await engine.executeRaw<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM facts WHERE fact = $1`,
+        ['durable fallback retry claim'],
+      );
+      expect(Number(rows[0]?.count ?? 0)).toBe(1);
+    } finally {
+      engine.insertFact = originalInsertFact;
+      await engine.unsetConfig('sync.write_through');
+      _resetWriteThroughCacheForTest();
     }
   });
 });

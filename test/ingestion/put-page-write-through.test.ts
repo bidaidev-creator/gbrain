@@ -12,7 +12,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { importFile, replayCanonicalFile } from '../../src/core/import-file.ts';
 import { resolvePageWriteTarget } from '../../src/core/write-through.ts';
+import { withPageLock } from '../../src/core/page-lock.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { operations, OperationError } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
@@ -101,6 +103,17 @@ describe('put_page write-through — happy path', () => {
     expect(onDisk).toContain('WT body');
   });
 
+  test('normalization-changing slug uses the already-held canonical lock', async () => {
+    const result = (await putPage.handler(makeCtx(), {
+      slug: 'Inbox/Mixed-Lock',
+      content: '---\ntitle: Mixed lock\n---\n\nnormalized body',
+    })) as { slug: string; write_through?: { written: boolean; path?: string } };
+
+    expect(result.slug).toBe('inbox/mixed-lock');
+    expect(result.write_through?.written).toBe(true);
+    expect(result.write_through?.path).toBe(path.join(brainDir, 'inbox/mixed-lock.md'));
+  }, 35_000);
+
   test('stamps provenance frontmatter (ingested_via=put_page for local CLI)', async () => {
     const ctx = makeCtx({ remote: false });
     const result = (await putPage.handler(ctx, {
@@ -144,6 +157,91 @@ describe('put_page write-through — happy path', () => {
       filePath: expectedPath,
       writeRoot: brainDir,
     });
+  });
+
+  test('sealed root-MCP artifact imports back to its original database slug', async () => {
+    const slug = 'acme-example-round-trip';
+    const result = (await putPage.handler(makeCtx({ remote: true }), {
+      slug,
+      content: '---\ntitle: Round trip\ntype: concept\n---\n\ncanonical body',
+    })) as { write_through?: { written: boolean; path?: string } };
+    const artifact = result.write_through?.path;
+    expect(artifact).toBe(path.join(brainDir, 'mcp/pages', `${slug}.md`));
+
+    const synced = await importFile(engine, artifact!, `mcp/pages/${slug}.md`, {
+      noEmbed: true,
+      inferFrontmatter: false,
+      sourceId: 'default',
+    });
+    expect(synced.slug).toBe(slug);
+
+    await engine.executeRaw('DELETE FROM pages WHERE source_id = $1 AND slug = $2', ['default', slug]);
+    const imported = await replayCanonicalFile(engine, artifact!, `mcp/pages/${slug}.md`, {
+      noEmbed: true,
+      inferFrontmatter: false,
+      sourceId: 'default',
+    });
+
+    expect(imported.status).toBe('imported');
+    expect(imported.slug).toBe(slug);
+    const restored = await engine.getPage(slug, { sourceId: 'default' });
+    expect(restored).not.toBeNull();
+    expect(restored?.source_kind).toBe('mcp:put_page');
+    expect(await engine.getPage(`mcp/pages/${slug}`, { sourceId: 'default' })).toBeNull();
+
+    const resynced = await importFile(engine, artifact!, `mcp/pages/${slug}.md`, {
+      noEmbed: true,
+      inferFrontmatter: false,
+      sourceId: 'default',
+    });
+    expect(resynced.error).toBeUndefined();
+  });
+
+  test('serializes the DB page write before a competing fence mutation', async () => {
+    const slug = 'people/put-page-lock-order';
+    const initial = (await putPage.handler(makeCtx(), {
+      slug,
+      content: '---\ntitle: Lock order\ntype: person\n---\n\ninitial body',
+    })) as { write_through?: { path?: string } };
+    const artifact = initial.write_through?.path;
+    expect(artifact).toBeTruthy();
+
+    let transactionStarted!: () => void;
+    const transactionSeen = new Promise<void>((resolve) => { transactionStarted = resolve; });
+    let releaseTransaction!: () => void;
+    const transactionGate = new Promise<void>((resolve) => { releaseTransaction = resolve; });
+    const guardedEngine = new Proxy(engine, {
+      get(target, prop, receiver) {
+        if (prop === 'transaction') {
+          return async (fn: Parameters<typeof engine.transaction>[0]) => {
+            transactionStarted();
+            await transactionGate;
+            return target.transaction(fn);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const putPromise = putPage.handler(makeCtx({ engine: guardedEngine }), {
+      slug,
+      content: '---\ntitle: Lock order\ntype: person\n---\n\nupdated body',
+    });
+    await transactionSeen;
+
+    let mutationEntered = false;
+    const mutationPromise = withPageLock(slug, async () => {
+      mutationEntered = true;
+      fs.appendFileSync(artifact!, '\n<!-- competing-fence-mutation -->\n');
+    }, { sourceId: 'default' });
+    await Bun.sleep(100);
+    releaseTransaction();
+    await putPromise;
+    await mutationPromise;
+
+    expect(mutationEntered).toBe(true);
+    expect(fs.readFileSync(artifact!, 'utf8')).toContain('competing-fence-mutation');
   });
 });
 

@@ -36,7 +36,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
 
 import type { BrainEngine, NewFact, FactVisibility } from '../engine.ts';
@@ -85,6 +85,8 @@ export interface FenceInputFact {
   sessionId: string | null;
   /** Trusted first-writer profile provenance. */
   originProfile?: string;
+  /** Persisted queue attribution, authoritative even if the page was recreated. */
+  originProfileAuthority?: 'trusted-job';
 }
 
 export interface FenceWriteResult {
@@ -120,6 +122,10 @@ export interface FenceWriteResult {
   sourceMissing?: true;
   /** True when canonical Markdown changed while extraction was running. */
   staleAtCommit?: true;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) signal.throwIfAborted();
 }
 
 const FAILURE_LOG_PATH = (): string => gbrainPath('facts.write_failures.jsonl');
@@ -269,7 +275,9 @@ export async function writeFactsToFence(
   engine: BrainEngine,
   target: FenceTarget,
   facts: FenceInputFact[],
+  abortSignal?: AbortSignal,
 ): Promise<FenceWriteResult> {
+  throwIfAborted(abortSignal);
   if (target.localPath === null) {
     return { inserted: 0, ids: [], legacyFallback: true };
   }
@@ -281,6 +289,7 @@ export async function writeFactsToFence(
   // legacyFallback contract as a missing local_path — the caller's DB-only
   // path still records the facts.
   if (await isWriteThroughDisabled(engine)) {
+    throwIfAborted(abortSignal);
     return { inserted: 0, ids: [], legacyFallback: true };
   }
 
@@ -297,6 +306,7 @@ export async function writeFactsToFence(
   // recorded `source_path`, so the fence lands in the file of record instead
   // of minting a slug-derived twin beside a human-named vault file.
   const resolved = await resolvePageWriteTarget(engine, target.slug, target.sourceId);
+  throwIfAborted(abortSignal);
   if (!resolved.ok) {
     // Target tree unusable (deleted dir, hostile source_path row, …) — the
     // caller routes the facts to the legacy DB-only path so they are
@@ -310,10 +320,14 @@ export async function writeFactsToFence(
   return withPageLock(
     target.slug,
     async () => {
+      throwIfAborted(abortSignal);
       // 1. Read existing body or stub-create.
       let body: string;
-      if (existsSync(filePath)) {
+      const originalFileExists = existsSync(filePath);
+      let originalBody: string | null = null;
+      if (originalFileExists) {
         body = readFileSync(filePath, 'utf-8');
+        originalBody = body;
         if (target.expectedFileSha256) {
           const currentHash = createHash('sha256').update(body).digest('hex');
           if (currentHash !== target.expectedFileSha256) {
@@ -357,6 +371,7 @@ export async function writeFactsToFence(
         // Stub-create the parent directory if it doesn't exist.
         mkdirSync(dirname(filePath), { recursive: true });
         const activePack = await loadActivePackBestEffort({ engine } as never);
+        throwIfAborted(abortSignal);
         body = stubEntityPage(target.slug, activePack?.manifest ?? null);
       }
 
@@ -401,9 +416,11 @@ export async function writeFactsToFence(
             WHERE source_id = $1 AND source_markdown_slug = $2`,
           [target.sourceId, target.slug],
         );
+        throwIfAborted(abortSignal);
         replaceDbOnlyPage = existingFenceFacts.length === 0 && Number(rows[0]?.replaceable ?? 0) > 0;
         dbMaxRowNum = replaceDbOnlyPage ? 0 : Number(rows[0]?.max_row_num ?? 0);
       } catch {
+        throwIfAborted(abortSignal);
         dbMaxRowNum = 0;
       }
       const fileMaxRowNum = existingFenceFacts.length > 0
@@ -443,6 +460,7 @@ export async function writeFactsToFence(
         : 'clean';
 
       // 3. Atomic write: .tmp first, then parse-validate, then rename.
+      throwIfAborted(abortSignal);
       writeFileSync(tmpPath, body, 'utf-8');
 
       // 4. Parse-before-rename: re-read the .tmp content and verify the
@@ -457,6 +475,7 @@ export async function writeFactsToFence(
 
       // 5. Rename .tmp → file. POSIX atomic; the canonical file is
       //    either the old content or the new content, never partial.
+      throwIfAborted(abortSignal);
       renameSync(tmpPath, filePath);
 
       // 6. Stamp the DB. extractFactsFromFenceText handles the
@@ -480,13 +499,38 @@ export async function writeFactsToFence(
         origin_profile: facts[i].originProfile ?? row.origin_profile ?? null,
       }));
 
-      const result = await engine.insertFacts( // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
-        enriched,
-        { source_id: target.sourceId },
-        replaceDbOnlyPage
-          ? { deleteForPageFirst: { slug: target.slug, excludeSourcePrefixes: ['cli:'] } }
-          : undefined,
-      );
+      const originProfileAuthority = facts.some(
+        (fact) => fact.originProfileAuthority === 'trusted-job',
+      ) ? 'trusted-job' as const : undefined;
+
+      let result: Awaited<ReturnType<BrainEngine['insertFacts']>>;
+      try {
+        // Cancellation between the canonical rename and DB transaction must
+        // compensate the file exactly like a transient insert failure.
+        throwIfAborted(abortSignal);
+        result = await engine.insertFacts( // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
+          enriched,
+          { source_id: target.sourceId },
+          replaceDbOnlyPage
+            ? { deleteForPageFirst: { slug: target.slug, excludeSourcePrefixes: ['cli:'] }, originProfileAuthority }
+            : originProfileAuthority ? { originProfileAuthority } : undefined,
+        );
+      } catch (insertError) {
+        try {
+          if (originalFileExists) {
+            writeFileSync(tmpPath, originalBody!, 'utf-8');
+            renameSync(tmpPath, filePath);
+          } else if (existsSync(filePath)) {
+            unlinkSync(filePath);
+          }
+        } catch (rollbackError) {
+          throw new AggregateError(
+            [insertError, rollbackError],
+            `facts fence DB insert failed and canonical rollback failed for ${target.sourceId}:${target.slug}`,
+          );
+        }
+        throw insertError;
+      }
       // v0.46 (#3014) — an unresolvable `superseded by #N` reference (self
       // / dangling / struck target) leaves superseded_by NULL; log it rather
       // than swallow it. The row still lands (expired_at set for struck
@@ -504,6 +548,10 @@ export async function writeFactsToFence(
           durabilityPrewriteState,
         );
       }
+      // If cancellation raced the already-started DB transaction, never let
+      // the durable worker report success. The fence coordinate is idempotent
+      // when the job is retried.
+      throwIfAborted(abortSignal);
       return { inserted: result.inserted, ids: result.ids };
     },
     { timeoutMs: 5_000, sourceId: target.sourceId },
