@@ -68,7 +68,11 @@ const CLIENT_NAMES = [
   'probe-dead-agent',
   'reissue-target',
   'admin-bound-agent',
+  'admin-no-profile-agent',
+  'admin-profile-agent',
+  'origin-profile-agent',
 ] as const;
+const LEGACY_TOKEN_NAMES = ['legacy-origin-agent', 'legacy-no-origin-agent'] as const;
 
 // Write sources by client (A's workspace derives from its name).
 const A_SOURCE = 'aurora-coder-workspace';
@@ -116,6 +120,9 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
       `DELETE FROM oauth_tokens WHERE client_id IN (SELECT client_id FROM oauth_clients WHERE client_name IN (${nameList}))`,
     );
     await conn.unsafe(`DELETE FROM oauth_clients WHERE client_name IN (${nameList})`);
+    await conn.unsafe(
+      `DELETE FROM access_tokens WHERE name IN ('legacy-origin-agent', 'legacy-no-origin-agent')`,
+    );
 
     // Seed the two shared sources. setupDB deleted every non-default source,
     // so this is a fresh create; ON CONFLICT keeps it re-runnable.
@@ -152,6 +159,9 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
         ...process.env,
         GBRAIN_POOL_SIZE: '16',
         GBRAIN_ADMIN_BOOTSTRAP_TOKEN: ADMIN_BOOTSTRAP_TOKEN,
+        GBRAIN_ORIGIN_PROFILE: '',
+        HERMES_PROFILE: '',
+        HERMES_HOME: '',
         ...NO_EMBED_ENV,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -190,6 +200,9 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
         console.error(`[afterAll] revoke-client cleanup failed for ${id}: ${e.message}`);
       }
     }
+    await getConn().unsafe(
+      `DELETE FROM access_tokens WHERE name IN ('legacy-origin-agent', 'legacy-no-origin-agent')`,
+    );
     await teardownDB();
   }, 30_000);
 
@@ -261,9 +274,12 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
    * execSync) so stdout and stderr assert separately — same ambient-env
    * passthrough idiom as the model file's execSync calls (the CLI reaches
    * the serve's brain via the ambient DATABASE_URL). */
-  function runRegister(args: string[]): { status: number | null; stdout: string; stderr: string } {
+  function runRegister(
+    args: string[],
+    env: NodeJS.ProcessEnv = process.env,
+  ): { status: number | null; stdout: string; stderr: string } {
     const res = spawnSync('bun', ['run', 'src/cli.ts', 'agent', 'register', ...args],
-      { cwd: process.cwd(), encoding: 'utf8', env: { ...process.env } });
+      { cwd: process.cwd(), encoding: 'utf8', env: { ...env } });
     return { status: res.status, stdout: res.stdout ?? '', stderr: res.stderr ?? '' };
   }
 
@@ -285,6 +301,20 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
       registeredClientIds.push(doc.client_id);
     }
     return doc;
+  }
+
+  function runAuthCreate(name: string, env: NodeJS.ProcessEnv): string {
+    expect((LEGACY_TOKEN_NAMES as readonly string[]).includes(name)).toBe(true);
+    const res = spawnSync(
+      'bun', ['run', 'src/cli.ts', 'auth', 'create', name, '--scopes', 'read'],
+      { cwd: process.cwd(), encoding: 'utf8', env: { ...env } },
+    );
+    if (res.status !== 0) {
+      throw new Error(`auth create exited ${res.status}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    }
+    const token = (res.stdout ?? '').match(/gbrain_[0-9a-f]{64}/)?.[0];
+    if (!token) throw new Error(`auth create returned no token:\n${res.stdout}`);
+    return token;
   }
 
   async function adminCookie(): Promise<string> {
@@ -336,6 +366,49 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
     const body = await list.text();
     expect(body).toContain('tools');
     expect(body).toContain('search');
+  }, 45_000);
+
+  test('case 1b: agent register stamps its trusted local origin profile', async () => {
+    const r = runRegister([
+      'origin-profile-agent',
+      '--harness', 'claude-code',
+      '--source', 'proj-widget',
+      '--url', `http://localhost:${PORT}`,
+      '--json', '--show-token',
+    ], {
+      ...process.env,
+      GBRAIN_ORIGIN_PROFILE: ' Profile-C ',
+      HERMES_PROFILE: '',
+      HERMES_HOME: '',
+    });
+    const doc = parseRegisterJson(r);
+    const whoami = await callTool(doc.access_token, 'whoami', {});
+    expect(whoami.isError).toBe(false);
+    expect(whoami.payload?.origin_profile).toBe('profile-c');
+  }, 45_000);
+
+  test('case 1c: auth create persists its normalized trusted local origin profile', async () => {
+    const token = runAuthCreate('legacy-origin-agent', {
+      ...process.env,
+      GBRAIN_ORIGIN_PROFILE: ' Profile-D ',
+      HERMES_PROFILE: '',
+      HERMES_HOME: '',
+    });
+    const whoami = await callTool(token, 'whoami', {});
+    expect(whoami.isError).toBe(false);
+    expect(whoami.payload?.origin_profile).toBe('profile-d');
+  }, 45_000);
+
+  test('case 1d: auth create safely omits an unknown origin profile', async () => {
+    const token = runAuthCreate('legacy-no-origin-agent', {
+      ...process.env,
+      GBRAIN_ORIGIN_PROFILE: '',
+      HERMES_PROFILE: '',
+      HERMES_HOME: '',
+    });
+    const whoami = await callTool(token, 'whoami', {});
+    expect(whoami.isError).toBe(false);
+    expect(whoami.payload?.origin_profile).toBeNull();
   }, 45_000);
 
   // =========================================================================
@@ -682,6 +755,77 @@ describeE2E('serve-http multi-agent E2E (cathedral-6)', () => {
     });
     expect(ghost.status).toBe(400);
     expect(((await ghost.json()) as any).error).toBe('unknown_source');
+  }, 30_000);
+
+  test('case 9b: admin register-client preserves an unknown origin as null', async () => {
+    const cookie = await adminCookie();
+    const res = await fetch(`${BASE}/admin/api/register-client`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'admin-no-profile-agent' }),
+    });
+    expect(res.ok).toBe(true);
+    const created = await res.json() as { clientId: string; clientSecret: string };
+    registeredClientIds.push(created.clientId);
+
+    const mint = await fetch(`${BASE}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: created.clientId,
+        client_secret: created.clientSecret,
+        scope: 'read',
+      }),
+    });
+    expect(mint.ok).toBe(true);
+    const token = ((await mint.json()) as { access_token: string }).access_token;
+    const whoami = await callTool(token, 'whoami', {});
+    expect(whoami.isError).toBe(false);
+    expect(whoami.payload?.origin_profile).toBeNull();
+  }, 30_000);
+
+  test('case 9c: admin register-client authenticates, validates, and normalizes an explicit origin', async () => {
+    const unauthenticated = await fetch(`${BASE}/admin/api/register-client`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'admin-spoof-attempt', originProfile: 'profile-b' }),
+    });
+    expect(unauthenticated.status).toBe(401);
+
+    const cookie = await adminCookie();
+    const invalid = await fetch(`${BASE}/admin/api/register-client`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'admin-invalid-profile', originProfile: 'Bad/Profile' }),
+    });
+    expect(invalid.status).toBe(400);
+    expect(((await invalid.json()) as { error: string }).error).toBe('invalid_origin_profile');
+
+    const res = await fetch(`${BASE}/admin/api/register-client`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'admin-profile-agent', originProfile: ' Profile-B ' }),
+    });
+    expect(res.ok).toBe(true);
+    const created = await res.json() as { clientId: string; clientSecret: string };
+    registeredClientIds.push(created.clientId);
+
+    const mint = await fetch(`${BASE}/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: created.clientId,
+        client_secret: created.clientSecret,
+        scope: 'read',
+      }),
+    });
+    expect(mint.ok).toBe(true);
+    const token = ((await mint.json()) as { access_token: string }).access_token;
+    const whoami = await callTool(token, 'whoami', {});
+    expect(whoami.isError).toBe(false);
+    expect(whoami.payload?.origin_profile).toBe('profile-b');
   }, 30_000);
 
   // =========================================================================

@@ -25,6 +25,8 @@ All notable changes to GBrain will be documented in this file.
   `gbrain upgrade` does not reconcile the private branch history.
 - Migration v143 is postcondition-oriented and safe for both the existing
   private schema-v125 lineage and normally upgraded upstream databases.
+- Facts provenance v2 stays isolated on `facts-provenance-v2-live`; deployments
+  require a dedicated worker subscribed to that queue.
 
 ## [0.46.32.0] - 2026-08-26
 

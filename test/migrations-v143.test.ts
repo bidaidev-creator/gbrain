@@ -108,6 +108,32 @@ async function insertProposal(claimText: string): Promise<void> {
   );
 }
 
+async function assertExplicitNullReplayPreserved(path: string): Promise<void> {
+  const pageSlug = `wiki/replay-null-origin-${path}`;
+  const factText = `explicit null replay ${path}`;
+  await engine.executeRaw(
+    `INSERT INTO pages (source_id, slug, type, title, compiled_truth, timeline, frontmatter, origin_profile)
+     VALUES ('default', $1, 'note', 'Known origin replay', 'body', '', '{}', 'profile-a')`,
+    [pageSlug],
+  );
+  await engine.executeRaw(
+    `INSERT INTO facts (
+       source_id, entity_slug, fact, kind, visibility, source,
+       source_markdown_slug, origin_profile, valid_from
+     ) VALUES (
+       'default', 'people/replay-example', $1, 'fact', 'private',
+       'fence:reconcile', $2, NULL, now()
+     )`,
+    [factText, pageSlug],
+  );
+  const rows = await engine.executeRaw<{ origin_profile: string | null }>(
+    `SELECT origin_profile FROM facts
+      WHERE source_id = 'default' AND fact = $1`,
+    [factText],
+  );
+  expect(rows).toEqual([{ origin_profile: null }]);
+}
+
 async function assertReconciledBehavior(): Promise<void> {
   expect(await presentOriginColumns()).toEqual([
     'facts.origin_profile',
@@ -188,6 +214,10 @@ describe('migration v143 registry and fresh schema', () => {
     ]);
     expect(freshIndexes).toEqual(['idx_facts_origin_profile', 'idx_pages_origin_profile']);
   });
+
+  test('fresh schema preserves an explicit-null canonical replay under a known-origin page', async () => {
+    await assertExplicitNullReplayPreserved('fresh');
+  });
 });
 
 describe('migration v143 upgrade reconciliation', () => {
@@ -195,6 +225,7 @@ describe('migration v143 upgrade reconciliation', () => {
     await resetToUpstream142();
     const result = await runMigrations(engine);
     expect(result).toEqual({ applied: 1, current: V143 });
+    await assertExplicitNullReplayPreserved('upstream');
     await assertReconciledBehavior();
   });
 
@@ -216,6 +247,7 @@ describe('migration v143 upgrade reconciliation', () => {
     await engine.executeRaw(
       `DELETE FROM pages WHERE source_id = 'default' AND slug = 'wiki/preserved-before-upgrade'`,
     );
+    await assertExplicitNullReplayPreserved('fork');
     await assertReconciledBehavior();
   });
 

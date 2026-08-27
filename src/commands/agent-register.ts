@@ -56,6 +56,7 @@ import {
   preflightOauthClientColumns,
   parseRegisterClientArgs,
   parseTokenTtl,
+  withLocalRegisterOrigin,
   type RegisterClientArgs,
   type RegisteredClient,
 } from './auth.ts';
@@ -509,7 +510,7 @@ export async function runAgentRegister(engine: BrainEngine | null, args: string[
     }
     for (const note of preflightNotes) console.error(`Note: ${note}`);
 
-    const registerArgs: RegisterClientArgs = {
+    const registerArgs: RegisterClientArgs = withLocalRegisterOrigin({
       grantTypes: ['client_credentials'],
       scopes: preset.scopes,
       sourceId: preset.writeSource,
@@ -523,7 +524,7 @@ export async function runAgentRegister(engine: BrainEngine | null, args: string[
       boundMaxConcurrent: undefined,
       budgetUsdPerDay: undefined,
       tokenTtlSeconds: undefined,
-    };
+    });
 
     let registered!: RegisteredClient;
     let createdWorkspace = false;

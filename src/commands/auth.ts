@@ -95,7 +95,11 @@ async function create(name: string, opts: { takesHolders?: string[]; scopes?: st
       const takesHolders = opts.takesHolders && opts.takesHolders.length > 0
         ? opts.takesHolders
         : ['world'];
-      const permissions = { takes_holders: takesHolders };
+      const originProfile = resolveLocalOriginProfile();
+      const permissions = {
+        takes_holders: takesHolders,
+        ...(originProfile ? { origin_profile: originProfile } : {}),
+      };
       // JSONB write: pass the object via executeRawJsonb with an explicit
       // ::jsonb cast in the SQL string. Both engines round-trip the object
       // through the wire-protocol type oid without the v0.12.0 double-encode

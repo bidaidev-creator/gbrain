@@ -1908,13 +1908,14 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       }
       const grants = Array.isArray(grantTypes) && grantTypes.length > 0 ? grantTypes : ['client_credentials'];
       const uris = Array.isArray(redirectUris) ? redirectUris : [];
-      const normalizedOriginProfile = originProfile === undefined || originProfile === null || originProfile === ''
-        ? resolveLocalOriginProfile()
-        : normalizeOriginProfile(originProfile);
-      if (!normalizedOriginProfile) {
+      const originProfileProvided = originProfile !== undefined && originProfile !== null && originProfile !== '';
+      const normalizedOriginProfile = originProfileProvided
+        ? normalizeOriginProfile(originProfile)
+        : resolveLocalOriginProfile();
+      if (originProfileProvided && !normalizedOriginProfile) {
         res.status(400).json({
           error: 'invalid_origin_profile',
-          message: 'originProfile is required and must be a stable profile identifier',
+          message: 'originProfile must be a stable profile identifier',
         });
         return;
       }

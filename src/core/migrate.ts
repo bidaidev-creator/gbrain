@@ -6310,7 +6310,12 @@ export const MIGRATIONS: Migration[] = [
       BEGIN
         IF TG_OP = 'UPDATE' THEN
           NEW.origin_profile := OLD.origin_profile;
-        ELSIF NEW.source_markdown_slug IS NOT NULL THEN
+        -- Canonical replay writes origin_profile explicitly. A NULL there is
+        -- historical unknown provenance and must stay unknown, even when the
+        -- owning page has a known origin. Current runtime writers stamp known
+        -- origins explicitly; validate those against the immutable page value.
+        ELSIF NEW.source_markdown_slug IS NOT NULL
+          AND NEW.origin_profile IS NOT NULL THEN
           SELECT p.origin_profile INTO page_origin_profile
             FROM pages p
            WHERE p.source_id = NEW.source_id
