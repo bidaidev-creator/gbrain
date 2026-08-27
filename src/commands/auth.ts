@@ -23,6 +23,7 @@ import { createHash, randomBytes } from 'crypto';
 import { loadConfig, toEngineConfig } from '../core/config.ts';
 import { createEngine } from '../core/engine-factory.ts';
 import type { BrainEngine } from '../core/engine.ts';
+import { normalizeOriginProfile, resolveLocalOriginProfile } from '../core/origin-profile.ts';
 import { assertAllowedScopes } from '../core/scope.ts';
 import { isUndefinedColumnError, isUndefinedTableError } from '../core/utils.ts';
 import { TOKEN_ID_RE } from '../core/token-mint.ts';
@@ -434,6 +435,7 @@ export interface RegisterClientArgs {
   boundMaxConcurrent: number | undefined;
   budgetUsdPerDay: string | undefined;
   tokenTtlSeconds: number | undefined;
+  originProfile?: string;
 }
 
 /** --token-ttl bounds: 1 minute .. 90 days. The SERVER default for CLI-minted
@@ -473,6 +475,7 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
     boundMaxConcurrent: undefined,
     budgetUsdPerDay: undefined,
     tokenTtlSeconds: undefined,
+    originProfile: undefined,
   };
   let i = 0;
   let grantTypesSet = false;
@@ -524,6 +527,12 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
         i += 2; break;
       }
       case '--source': out.sourceId = requireValue(); i += 2; break;
+      case '--origin-profile': {
+        const normalized = normalizeOriginProfile(requireValue());
+        if (!normalized) throw new Error('--origin-profile must be a valid profile identifier');
+        out.originProfile = normalized;
+        i += 2; break;
+      }
       case '--federated-read': {
         const v = requireValue();
         out.federatedRead = v.split(',').map(s => s.trim()).filter(Boolean);
@@ -579,6 +588,16 @@ export function parseRegisterClientArgs(args: string[]): RegisterClientArgs {
     out.grantTypes = ['authorization_code', 'refresh_token'];
   }
   return out;
+}
+
+/** Stamp the trusted local profile on manually registered OAuth clients. */
+export function withLocalRegisterOrigin(
+  parsed: RegisterClientArgs,
+  env: NodeJS.ProcessEnv = process.env,
+): RegisterClientArgs {
+  if (parsed.originProfile) return parsed;
+  const originProfile = resolveLocalOriginProfile(env);
+  return originProfile ? { ...parsed, originProfile } : parsed;
 }
 
 /**
@@ -666,6 +685,7 @@ export async function registerScopedClient(
   const provider = new GBrainOAuthProvider({ sql });
   const { clientId, clientSecret } = await provider.registerClientManual(
     name, grantTypes, scopes, redirectUris, sourceId, federatedRead, tokenEndpointAuthMethod, agentBindings,
+    parsed.originProfile,
   );
 
   const ttl = parsed.tokenTtlSeconds ?? opts.tokenTtlSeconds;
@@ -772,7 +792,7 @@ async function registerClient(name: string, args: string[]) {
   }
   let parsed: RegisterClientArgs;
   try {
-    parsed = parseRegisterClientArgs(args);
+    parsed = withLocalRegisterOrigin(parseRegisterClientArgs(args));
   } catch (e: any) {
     console.error(`Error: ${e.message}`);
     console.error('Usage: auth register-client <name> [--grant-types G] [--scopes S] [--source SOURCE] [--federated-read SRC1,SRC2,...] [--redirect-uri URI ...] [--token-endpoint-auth-method client_secret_post|client_secret_basic|none] [--bound-tools T1,T2] [--bound-source SOURCE] [--bound-brain BRAIN] [--bound-slug-prefixes P1,P2] [--bound-max-concurrent N] [--budget-usd-per-day USD] [--token-ttl SECONDS]');

@@ -39,6 +39,8 @@ export interface MinionJob {
   status: MinionJobStatus;
   priority: number;
   data: Record<string, unknown>;
+  /** Trusted submitter profile persisted outside mutable job data. */
+  origin_profile: string | null;
 
   // Retry
   max_attempts: number;
@@ -115,6 +117,8 @@ export interface MinionJobInput {
   data?: Record<string, unknown>;
   queue?: string;
   priority?: number;
+  /** Trusted submitter profile persisted outside mutable job data. */
+  origin_profile?: string;
   max_attempts?: number;
   backoff_type?: BackoffType;
   backoff_delay?: number;
@@ -264,6 +268,7 @@ export interface MinionJobContext {
   id: number;
   name: string;
   data: Record<string, unknown>;
+  origin_profile?: string | null;
   attempts_made: number;
   /** AbortSignal for cooperative cancellation (fires on timeout, cancel, pause, or lock loss). */
   signal: AbortSignal;
@@ -444,6 +449,7 @@ export function rowToMinionJob(row: Record<string, unknown>): MinionJob {
     status: row.status as MinionJobStatus,
     priority: row.priority as number,
     data: (typeof row.data === 'string' ? JSON.parse(row.data) : row.data ?? {}) as Record<string, unknown>,
+    origin_profile: (row.origin_profile as string | null) ?? null,
     max_attempts: row.max_attempts as number,
     attempts_made: row.attempts_made as number,
     attempts_started: row.attempts_started as number,

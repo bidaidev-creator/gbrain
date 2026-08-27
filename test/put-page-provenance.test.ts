@@ -112,6 +112,84 @@ async function readProvenance(slug: string): Promise<{
   };
 }
 
+async function readOrigin(slug: string): Promise<{
+  origin_profile: string | null;
+  frontmatter_origin_profile: string | null;
+}> {
+  const rows = await engine.executeRaw<{
+    origin_profile: string | null;
+    frontmatter_origin_profile: string | null;
+  }>(
+    `SELECT origin_profile,
+            frontmatter->>'origin_profile' AS frontmatter_origin_profile
+       FROM pages
+      WHERE source_id = 'default' AND slug = $1`,
+    [slug],
+  );
+  return rows[0] ?? { origin_profile: null, frontmatter_origin_profile: null };
+}
+
+describe('put_page provenance — immutable origin profile', () => {
+  test('authenticated profile overrides spoofed page frontmatter', async () => {
+    const result = await putPageOp.handler(makeCtx({ remote: true, originProfile: 'profile-b' }), {
+      slug: 'wiki/profile-origin-spoof',
+      content: '---\ntype: note\ntitle: Profile Origin\norigin_profile: default\n---\n\nbody',
+    }) as Record<string, unknown>;
+
+    expect(await readOrigin('wiki/profile-origin-spoof')).toEqual({
+      origin_profile: 'profile-b',
+      frontmatter_origin_profile: 'profile-b',
+    });
+    expect(result.origin_profile).toBe('profile-b');
+  });
+
+  test('search results expose the immutable origin profile', async () => {
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'profile-b' }), {
+      slug: 'wiki/profile-origin-search',
+      content: '---\ntype: note\ntitle: Origin Search\n---\n\nuniquely searchable provenance text',
+    });
+
+    const results = await engine.searchKeyword('uniquely searchable provenance', { sourceId: 'default' });
+    expect(results.find(r => r.slug === 'wiki/profile-origin-search')?.origin_profile).toBe('profile-b');
+  });
+
+  test('first writer remains the origin after another profile edits the page', async () => {
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'profile-b' }), {
+      slug: 'wiki/profile-origin-immutable',
+      content: '---\ntype: note\ntitle: V1\n---\n\nwritten by Profile-B',
+    });
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'default' }), {
+      slug: 'wiki/profile-origin-immutable',
+      content: '---\ntype: note\ntitle: V2\n---\n\nedited by default',
+    });
+
+    expect(await readOrigin('wiki/profile-origin-immutable')).toEqual({
+      origin_profile: 'profile-b',
+      frontmatter_origin_profile: 'profile-b',
+    });
+  });
+
+  test('an existing historical page stays unknown after an authenticated edit', async () => {
+    await engine.putPage('wiki/profile-origin-historical-unknown', {
+      type: 'note',
+      title: 'Historical Unknown',
+      compiled_truth: 'legacy body',
+      timeline: '',
+      frontmatter: {},
+    });
+
+    await putPageOp.handler(makeCtx({ remote: true, originProfile: 'profile-b' }), {
+      slug: 'wiki/profile-origin-historical-unknown',
+      content: '---\ntype: note\ntitle: Historical Unknown\n---\n\nedited body',
+    });
+
+    expect(await readOrigin('wiki/profile-origin-historical-unknown')).toEqual({
+      origin_profile: null,
+      frontmatter_origin_profile: null,
+    });
+  });
+});
+
 describe('put_page provenance — trusted local caller (ctx.remote === false)', () => {
   test('client params honored: source_kind / source_uri / ingested_via populate DB', async () => {
     const ctx = makeCtx({ remote: false });

@@ -161,7 +161,7 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx): CjkKeywor
     return {
       sql: `WITH ranked AS (
            SELECT
-             p.slug, p.id as page_id, p.title, p.type, p.source_id,
+             p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
              p.effective_date, p.effective_date_source,
              CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL
                THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,
@@ -189,7 +189,7 @@ export function buildCJKKeywordSql(query: string, ctx: CjkKeywordCtx): CjkKeywor
   }
   return {
     sql: `SELECT
-           p.slug, p.id as page_id, p.title, p.type, p.source_id,
+           p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
            p.effective_date, p.effective_date_source,
            CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL
              THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,

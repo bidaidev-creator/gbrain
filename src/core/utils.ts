@@ -67,6 +67,7 @@ export function validateSlug(slug: string): string {
 export const HASH_EPHEMERAL_FRONTMATTER_KEYS: readonly string[] = [
   'captured_at',
   'ingested_at',
+  'origin_profile',
   QUARANTINE_KEY,
   CONTENT_FLAG_KEY,
   EMBED_SKIP_KEY,
@@ -177,6 +178,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
   const salienceTouchedAt = readOptionalDate(row.salience_touched_at);
   const effectiveDateSource = row.effective_date_source as Page['effective_date_source'] | undefined;
   const importFilename = row.import_filename as string | null | undefined;
+  const originProfile = row.origin_profile === undefined ? undefined : (row.origin_profile as string | null);
   // v0.39.3.0 CV5 — three-state read for provenance columns. Matches the
   // v0.26.5 deleted_at pattern: undefined when the SELECT projection didn't
   // include the column (older code paths); null when the column is NULL
@@ -209,6 +211,7 @@ export function rowToPage(row: Record<string, unknown>): Page {
     ...(effectiveDate !== undefined && { effective_date: effectiveDate }),
     ...(effectiveDateSource !== undefined && { effective_date_source: effectiveDateSource }),
     ...(importFilename !== undefined && { import_filename: importFilename }),
+    ...(originProfile !== undefined && { origin_profile: originProfile }),
     ...(salienceTouchedAt !== undefined && { salience_touched_at: salienceTouchedAt }),
     // v0.39.3.0 (columns added in migration v81 — WARN-8 + CV5). Three-state
     // optional read; absent SELECT projections compile unchanged.
@@ -437,6 +440,9 @@ export function rowToSearchResult(row: Record<string, unknown>): SearchResult {
   // is shared by both paths.
   if (typeof row.source_id === 'string') {
     result.source_id = row.source_id;
+  }
+  if ('origin_profile' in row) {
+    result.origin_profile = typeof row.origin_profile === 'string' ? row.origin_profile : null;
   }
   // v0.34: effective_date / effective_date_source carried through from the
   // pages join. Same three-state read as readOptionalDate elsewhere: the

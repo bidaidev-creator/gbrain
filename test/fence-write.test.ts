@@ -15,6 +15,7 @@
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -100,6 +101,40 @@ function installFakeDurabilityHook(repoPath: string): void {
 }
 
 describe('writeFactsToFence — happy path', () => {
+  test('persists trusted profile origin in both the fence and facts index', async () => {
+    const slug = 'people/profile-origin';
+    const result = await writeFactsToFence(
+      engine,
+      { sourceId: 'default', localPath: brainDir, slug },
+      [baseInput({ fact: 'Profile-authored fact', originProfile: 'profile-b' })],
+    );
+
+    expect(result.inserted).toBe(1);
+    const rows = await engine.executeRaw<{ origin_profile: string | null }>(
+      `SELECT origin_profile FROM facts WHERE id = $1`,
+      [result.ids[0]],
+    );
+    expect(rows[0]?.origin_profile).toBe('profile-b');
+    expect(readFileSync(join(brainDir, `${slug}.md`), 'utf-8')).toContain('| profile-b |');
+  });
+
+  test('rejects a canonical file that changed after extraction began', async () => {
+    const filePath = join(brainDir, 'notes/revision-race.md');
+    mkdirSync(join(brainDir, 'notes'), { recursive: true });
+    const revisionA = '# Revision A\n';
+    const revisionB = '# Revision B\n';
+    writeFileSync(filePath, revisionB, 'utf-8');
+
+    const result = await writeFactsToFence(engine, {
+      sourceId: 'default', localPath: brainDir, slug: 'notes/revision-race',
+      requireExisting: true,
+      expectedFileSha256: createHash('sha256').update(revisionA).digest('hex'),
+    }, [baseInput()]);
+
+    expect(result.staleAtCommit).toBe(true);
+    expect(result.inserted).toBe(0);
+    expect(readFileSync(filePath, 'utf-8')).toBe(revisionB);
+  });
   test('stub-creates entity page when none exists, writes fence, stamps DB', async () => {
     const result = await writeFactsToFence(
       engine,
@@ -400,7 +435,42 @@ describe('lookupSourceLocalPath', () => {
   });
 });
 
-describe('writeFactsToFence — row_num survives a fence-less rewrite', () => {
+describe('writeFactsToFence — first-fence DB reconciliation', () => {
+  test('first fence atomically replaces DB-only non-CLI rows and restarts row numbering', async () => {
+    const slug = 'people/db-only-reconcile';
+    const filePath = join(brainDir, `${slug}.md`);
+    mkdirSync(join(brainDir, 'people'), { recursive: true });
+    writeFileSync(filePath, '# DB-only reconcile\n\nCanonical page without a facts fence.\n', 'utf-8');
+
+    await engine.insertFacts([
+      { ...baseInput({ fact: 'stale row one' }), row_num: 1, source_markdown_slug: slug },
+      { ...baseInput({ fact: 'stale row two' }), row_num: 2, source_markdown_slug: slug },
+      {
+        ...baseInput({ fact: 'conversation memory', source: 'cli:remember' }),
+        row_num: 99,
+        // Conversation facts are DB-only and do not own a fence coordinate.
+        source_markdown_slug: null as unknown as string,
+      },
+    ], { source_id: 'default' });
+
+    const result = await writeFactsToFence(
+      engine,
+      { sourceId: 'default', localPath: brainDir, slug },
+      [baseInput({ fact: 'canonical row one' }), baseInput({ fact: 'canonical row two' })],
+    );
+
+    expect(result.inserted).toBe(2);
+    const rows = await engine.executeRaw<{ fact: string; row_num: number | null; source: string | null }>(
+      `SELECT fact, row_num, source FROM facts ORDER BY COALESCE(row_num, 9999)`,
+    );
+    expect(rows).toEqual([
+      { fact: 'canonical row one', row_num: 1, source: 'mcp:put_page' },
+      { fact: 'canonical row two', row_num: 2, source: 'mcp:put_page' },
+      { fact: 'conversation memory', row_num: 99, source: 'cli:remember' },
+    ]);
+    expect(readFileSync(filePath, 'utf-8')).not.toContain('stale row');
+  });
+
   // Regression: row_num uniqueness is enforced by idx_facts_fence_key on
   // (source_id, source_markdown_slug, row_num), but the value was derived
   // from the markdown fence alone, falling back to 1 when the file has no
@@ -408,7 +478,7 @@ describe('writeFactsToFence — row_num survives a fence-less rewrite', () => {
   // fence (put_page write-through, sync, dream-cycle reverse-render) then
   // makes the next absorb re-issue an already-taken row_num, and the whole
   // batch dies on a duplicate-key error.
-  test('does not reuse a row_num after the fence is stripped from the file', async () => {
+  test('replaces stale fence-owned rows after the fence is stripped from the file', async () => {
     const slug = 'people/carol';
     const filePath = join(brainDir, `${slug}.md`);
 
@@ -428,8 +498,8 @@ describe('writeFactsToFence — row_num survives a fence-less rewrite', () => {
     );
     expect(readFileSync(filePath, 'utf-8')).not.toContain('First fact');
 
-    // Pre-fix this threw: upsertFactRow restarted at 1, colliding with the
-    // existing rows on idx_facts_fence_key.
+    // The missing fence makes the DB rows non-canonical. Replace them in the
+    // insert transaction instead of appending behind invisible stale rows.
     const second = await writeFactsToFence(
       engine,
       { sourceId: 'default', localPath: brainDir, slug },
@@ -444,9 +514,8 @@ describe('writeFactsToFence — row_num survives a fence-less rewrite', () => {
       [slug],
     );
     const rowNums = rows.rows.map((r: { row_num: number }) => r.row_num);
-    // Three distinct row_nums, and the new one clears the previous maximum.
-    expect(new Set(rowNums).size).toBe(3);
-    expect(Math.max(...rowNums)).toBeGreaterThan(2);
+    expect(rowNums).toEqual([1]);
+    expect(rows.rows[0].fact).toBe('Third fact');
   });
 
   test('still writes when the facts table cannot be consulted', async () => {

@@ -6,6 +6,9 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import {
@@ -192,10 +195,14 @@ describe('ontology_propose visibility site (operations.ts ~:5812) [ENG-8]', () =
 });
 
 describe('backstop minion-payload visibility site (backstop.ts queue mode) [ENG-8]', () => {
+  let canonicalRoot: string;
+
   // The backstop gates on extraction availability before enqueueing; this
   // block asserts the minion PAYLOAD, not availability — stub the chat
   // transport so the gate passes regardless of shard env keys.
-  beforeAll(() => {
+  beforeAll(async () => {
+    canonicalRoot = mkdtempSync(join(tmpdir(), 'gbrain-facts-visibility-'));
+    await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [canonicalRoot]);
     __setChatTransportForTests(async () => ({
       text: '[]',
       blocks: [{ type: 'text', text: '[]' }],
@@ -205,20 +212,31 @@ describe('backstop minion-payload visibility site (backstop.ts queue mode) [ENG-
       providerId: 'anthropic',
     }));
   });
-  afterAll(() => { __setChatTransportForTests(null); });
+  afterAll(async () => {
+    __setChatTransportForTests(null);
+    try {
+      await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+    } finally {
+      rmSync(canonicalRoot, { recursive: true, force: true });
+    }
+  });
   afterEach(async () => {
     __resetShortLivedCliForTests();
     await engine.unsetConfig(FACTS_DEFAULT_VISIBILITY_KEY);
-    await engine.executeRaw(`DELETE FROM minion_jobs WHERE name = 'facts-absorb'`).catch(() => {});
+    await engine.executeRaw(`DELETE FROM minion_jobs WHERE name = 'facts-absorb-v2'`).catch(() => {});
   });
 
   async function submitAndReadPayload(slug: string, visibility?: 'private' | 'world') {
+    const compiledTruth = `An eligible note body for ${slug}. ${'Enough prose to clear the minimum body length gate. '.repeat(3)}`;
+    const filePath = join(canonicalRoot, `${slug}.md`);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, compiledTruth);
     markShortLivedCliProcess(); // route queue mode through the durable minion job
     const r = await runFactsBackstop(
       {
         slug,
         type: 'note',
-        compiled_truth: `An eligible note body for ${slug}. ${'Enough prose to clear the minimum body length gate. '.repeat(3)}`,
+        compiled_truth: compiledTruth,
         frontmatter: {},
       },
       {
@@ -233,7 +251,7 @@ describe('backstop minion-payload visibility site (backstop.ts queue mode) [ENG-
     expect(r.mode).toBe('queue');
     expect((r as { enqueued: boolean }).enqueued).toBe(true);
     const rows = await engine.executeRaw<{ data: unknown }>(
-      `SELECT data FROM minion_jobs WHERE name = 'facts-absorb'`,
+      `SELECT data FROM minion_jobs WHERE name = 'facts-absorb-v2'`,
     );
     const payloads = rows.map((row) =>
       (typeof row.data === 'string' ? JSON.parse(row.data) : row.data) as { slug: string; visibility: string },

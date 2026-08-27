@@ -84,6 +84,20 @@ describe('v0.35.4 — facts fence typed-claim parser', () => {
 });
 
 describe('v0.35.4 — facts fence typed-claim renderer', () => {
+  test('origin profile survives canonical render and replay without typed columns', () => {
+    const facts: ParsedFact[] = [{
+      rowNum: 1, claim: 'Profile-B supplied this fact', kind: 'fact', confidence: 1,
+      visibility: 'private', notability: 'high', source: 'meeting',
+      originProfile: 'profile-b', active: true,
+    }];
+    const rendered = renderFactsTable(facts);
+    expect(rendered).toContain('| origin_profile |');
+    const parsed = parseFactsFence(rendered).facts;
+    expect(parsed[0]?.originProfile).toBe('profile-b');
+    expect(parsed[0]?.claimMetric).toBeUndefined();
+    const replay = extractFactsFromFenceText(parsed, 'people/profile-b-example', 'default');
+    expect(replay[0]?.origin_profile).toBe('profile-b');
+  });
   test('renders 10-cell shape when no row has typed fields (backward compat)', () => {
     const facts: ParsedFact[] = [
       {

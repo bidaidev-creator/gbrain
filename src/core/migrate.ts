@@ -6259,6 +6259,80 @@ export const MIGRATIONS: Migration[] = [
       process.stderr.write(`  v142: takes.embedding resized to vector(${embeddingDim}); existing take vectors cleared\n`);
     },
   },
+  {
+    version: 143,
+    name: 'reconcile_origin_profile_and_take_proposals',
+    // Private-fork reconciliation. The private lineage used v125 for
+    // immutable origin_profile provenance while upstream used v125 to widen
+    // take-proposal idempotency from one row per page revision to one row per
+    // claim. A private database already stamped at 125 skips upstream's v125,
+    // so this new version enforces both postconditions without guessing any
+    // historical origin values.
+    idempotent: true,
+    sql: `
+      DROP INDEX IF EXISTS take_proposals_idempotency_idx;
+      CREATE UNIQUE INDEX IF NOT EXISTS take_proposals_idempotency_idx
+        ON take_proposals (source_id, page_slug, content_hash, prompt_version, md5(claim_text));
+
+      ALTER TABLE pages ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE facts ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+      ALTER TABLE minion_jobs ADD COLUMN IF NOT EXISTS origin_profile TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_pages_origin_profile
+        ON pages(origin_profile) WHERE origin_profile IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_facts_origin_profile
+        ON facts(origin_profile) WHERE origin_profile IS NOT NULL;
+
+      CREATE OR REPLACE FUNCTION preserve_page_origin_profile_fn()
+      RETURNS trigger
+      SET search_path = pg_catalog, public
+      AS $fn$
+      BEGIN
+        IF NEW.origin_profile IS DISTINCT FROM OLD.origin_profile THEN
+          NEW.origin_profile := OLD.origin_profile;
+        END IF;
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS pages_preserve_origin_profile ON pages;
+      CREATE TRIGGER pages_preserve_origin_profile
+        BEFORE UPDATE OF origin_profile ON pages
+        FOR EACH ROW EXECUTE FUNCTION preserve_page_origin_profile_fn();
+
+      CREATE OR REPLACE FUNCTION inherit_fact_origin_profile_fn()
+      RETURNS trigger
+      SET search_path = pg_catalog, public
+      AS $fn$
+      DECLARE
+        page_origin_profile TEXT;
+      BEGIN
+        IF TG_OP = 'UPDATE' THEN
+          NEW.origin_profile := OLD.origin_profile;
+        ELSIF NEW.source_markdown_slug IS NOT NULL THEN
+          SELECT p.origin_profile INTO page_origin_profile
+            FROM pages p
+           WHERE p.source_id = NEW.source_id
+             AND p.slug = NEW.source_markdown_slug
+           LIMIT 1;
+          IF FOUND THEN
+            NEW.origin_profile := page_origin_profile;
+          END IF;
+        END IF;
+        RETURN NEW;
+      END;
+      $fn$ LANGUAGE plpgsql;
+
+      DROP TRIGGER IF EXISTS facts_inherit_origin_profile ON facts;
+      CREATE TRIGGER facts_inherit_origin_profile
+        BEFORE INSERT OR UPDATE OF source_markdown_slug, origin_profile ON facts
+        FOR EACH ROW EXECUTE FUNCTION inherit_fact_origin_profile_fn();
+
+      -- Existing NULL means unknown. Do not backfill historical pages,
+      -- facts, clients, or jobs with a fabricated profile identity.
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

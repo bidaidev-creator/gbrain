@@ -410,12 +410,13 @@ function toBatchInput(pageId: number, t: ParsedTake, supersededBy?: number | nul
 }
 
 async function withTakesLock<T>(
-  target: Pick<TakesWriteTarget, 'slug' | 'lockTimeoutMs'>,
+  target: Pick<TakesWriteTarget, 'slug' | 'sourceId' | 'lockTimeoutMs'>,
   fn: () => Promise<T>,
 ): Promise<T> {
   try {
     return await withPageLock(target.slug, fn, {
       ...(target.lockTimeoutMs !== undefined ? { timeoutMs: target.lockTimeoutMs } : {}),
+      sourceId: target.sourceId ?? 'default',
     });
   } catch (err) {
     if (err instanceof TakesWriteError) throw err;

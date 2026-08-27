@@ -12,6 +12,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { PGLiteEngine } from '../../src/core/pglite-engine.ts';
+import { resolvePageWriteTarget } from '../../src/core/write-through.ts';
 import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import { operations, OperationError } from '../../src/core/operations.ts';
 import type { OperationContext } from '../../src/core/operations.ts';
@@ -123,6 +124,26 @@ describe('put_page write-through — happy path', () => {
     // YAML quotes strings containing `:` so the literal frontmatter line
     // is `ingested_via: 'mcp:put_page'`. Match the value substring.
     expect(onDisk).toMatch(/ingested_via:\s*['"]?mcp:put_page['"]?/);
+  });
+
+  test('remote root slug writes beneath the sealed mcp/pages namespace', async () => {
+    const slug = 'acme-example-remote-note';
+    const result = (await putPage.handler(makeCtx({ remote: true, originProfile: 'profile-b' }), {
+      slug,
+      content: '---\ntitle: Remote note\ntype: concept\n---\n\nbody',
+    })) as { write_through?: { written: boolean; path?: string } };
+
+    const expectedPath = path.join(brainDir, 'mcp/pages', `${slug}.md`);
+    expect(result.write_through).toMatchObject({ written: true, path: expectedPath });
+    expect(fs.existsSync(path.join(brainDir, `${slug}.md`))).toBe(false);
+    const onDisk = fs.readFileSync(expectedPath, 'utf8');
+    expect(onDisk).toMatch(new RegExp(`^slug: ${slug}$`, 'm'));
+    expect(onDisk).toMatch(/^origin_profile: profile-b$/m);
+    expect(await resolvePageWriteTarget(engine, slug, 'default')).toEqual({
+      ok: true,
+      filePath: expectedPath,
+      writeRoot: brainDir,
+    });
   });
 });
 

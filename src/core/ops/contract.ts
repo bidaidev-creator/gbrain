@@ -146,6 +146,8 @@ export interface AuthInfo {
    * on every request — see PR #586 review note D14=B).
    */
   clientName?: string;
+  /** Immutable profile identity bound to this authenticated client. */
+  originProfile?: string;
   scopes: string[];
   expiresAt?: number;
   /**
@@ -273,6 +275,8 @@ export interface OperationContext {
    * remote/untrusted (defense in depth in case the type is bypassed via cast).
    */
   remote: boolean;
+  /** Resolved local or authenticated profile identity for provenance. */
+  originProfile?: string;
   /**
    * Transport marker for auth-less remote surfaces (#1061). The stdio MCP
    * dispatch sets 'stdio' — it is deliberately `remote: true` (agent-facing,

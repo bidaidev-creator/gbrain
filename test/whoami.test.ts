@@ -29,11 +29,12 @@ function ctxWith(overrides: Partial<OperationContext>): OperationContext {
 describe('whoami op contract', () => {
   test('local transport (ctx.remote === false) returns empty scopes', async () => {
     const result = (await whoami.handler(
-      ctxWith({ remote: false }),
+      ctxWith({ remote: false, originProfile: 'default' }),
       {},
     )) as any;
     expect(result.transport).toBe('local');
     expect(result.scopes).toEqual([]);
+    expect(result.origin_profile).toBe('default');
   });
 
   test('local transport ignores ctx.auth even if a stale value leaked through', async () => {
@@ -62,6 +63,7 @@ describe('whoami op contract', () => {
       clientName: 'gstack-test',
       scopes: ['read', 'sources_admin'],
       expiresAt: 1234567890,
+      originProfile: 'profile-b',
       sourceId: 'hot-memory',
       allowedSources: ['hot-memory', 'canonical-brain'],
     };
@@ -77,6 +79,7 @@ describe('whoami op contract', () => {
       expires_at: 1234567890,
       source_id: 'hot-memory',
       federated_read: ['hot-memory', 'canonical-brain'],
+      origin_profile: 'profile-b',
     });
   });
 
@@ -144,6 +147,7 @@ describe('whoami op contract', () => {
     expect(result.token_name).toBe('my-personal-token');
     expect(result.scopes).toEqual(['read', 'write', 'admin']);
     expect(result.expires_at).toBeNull();
+    expect(result.origin_profile).toBeNull();
   });
 
   // #1061: stdio MCP is remote/untrusted by design but has no per-token auth

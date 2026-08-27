@@ -40,6 +40,7 @@ import {
 import { hasScope, ALLOWED_SCOPES_LIST, normalizeScopesInput } from '../core/scope.ts';
 import { normalizeTokenScopes } from '../core/legacy-token-scope.ts';
 import { normalizeSourceInput, normalizeFederatedReadInput } from '../core/source-id.ts';
+import { normalizeOriginProfile, resolveLocalOriginProfile } from '../core/origin-profile.ts';
 import { summarizeMcpParams, dispatchToolCall, requestLogStatusForResult } from '../mcp/dispatch.ts';
 import { resolveStrictParamsMode } from '../mcp/validate-params.ts';
 import { buildToolDefs } from '../mcp/tool-defs.ts';
@@ -1892,6 +1893,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       // normalizeScopesInput handles all four valid shapes (string, string[],
       // missing, empty) and rejects the rest with a structured 400.
       const { name, source, federatedRead, tokenTtl, grantTypes, redirectUris, tokenEndpointAuthMethod } = req.body;
+      const originProfile = (req.body as Record<string, unknown>).originProfile;
       const rawScopes = (req.body as Record<string, unknown>).scopes ?? (req.body as Record<string, unknown>).scope;
       if (!name) { res.status(400).json({ error: 'Name required' }); return; }
       let scopeString: string;
@@ -1906,6 +1908,16 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
       }
       const grants = Array.isArray(grantTypes) && grantTypes.length > 0 ? grantTypes : ['client_credentials'];
       const uris = Array.isArray(redirectUris) ? redirectUris : [];
+      const normalizedOriginProfile = originProfile === undefined || originProfile === null || originProfile === ''
+        ? resolveLocalOriginProfile()
+        : normalizeOriginProfile(originProfile);
+      if (!normalizedOriginProfile) {
+        res.status(400).json({
+          error: 'invalid_origin_profile',
+          message: 'originProfile is required and must be a stable profile identifier',
+        });
+        return;
+      }
       // v0.41.3 (T1+T4): validate token_endpoint_auth_method via shared
       // ALLOWED_TOKEN_ENDPOINT_AUTH_METHODS before reaching the provider.
       // Pre-v0.41.3 this endpoint did INSERT (confidential) → UPDATE (NULL
@@ -2039,6 +2051,7 @@ export async function runServeHttp(engine: BrainEngine, options: ServeHttpOption
           boundMaxConcurrent: undefined,
           budgetUsdPerDay: undefined,
           tokenTtlSeconds: undefined,
+          originProfile: normalizedOriginProfile,
         }, { tokenTtlSeconds: ttlNum, columns });
       });
       if (dupClientId !== null) {

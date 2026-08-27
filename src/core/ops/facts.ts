@@ -107,6 +107,7 @@ const extract_facts: Operation = {
       engine: ctx.engine,
       sourceId,
       sessionId: typeof p.session_id === 'string' ? p.session_id : null,
+      originProfile: ctx.originProfile,
       entityHints,
       source: 'mcp:extract_facts',
       visibility,
@@ -425,6 +426,7 @@ const recall: Operation = {
         consolidated_into: r.consolidated_into,
         source: r.source,
         source_session: r.source_session,
+        origin_profile: r.origin_profile,
         // #4206: provenance context (e.g. extract_facts' source_slug) rides
         // the recall projection like every other provenance field.
         context: r.context,

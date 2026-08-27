@@ -35,6 +35,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative } from 'node:path';
 
@@ -57,6 +58,10 @@ export interface FenceTarget {
   localPath: string | null;
   /** Entity slug — also becomes source_markdown_slug + the file basename. */
   slug: string;
+  /** Page-triggered absorption must never fabricate a missing source file. */
+  requireExisting?: boolean;
+  /** Exact canonical Markdown byte hash captured before extraction. */
+  expectedFileSha256?: string;
 }
 
 /** Input fact prepared by runPipelineWithBody (post-dedup). */
@@ -78,6 +83,8 @@ export interface FenceInputFact {
   validUntil?: Date | null;
   embedding: Float32Array | null;
   sessionId: string | null;
+  /** Trusted first-writer profile provenance. */
+  originProfile?: string;
 }
 
 export interface FenceWriteResult {
@@ -109,6 +116,10 @@ export interface FenceWriteResult {
    * refusal writePageThrough applies (#2018 `repo_not_found`).
    */
   targetUnresolvable?: true;
+  /** True when a required source file disappeared before commit. */
+  sourceMissing?: true;
+  /** True when canonical Markdown changed while extraction was running. */
+  staleAtCommit?: true;
 }
 
 const FAILURE_LOG_PATH = (): string => gbrainPath('facts.write_failures.jsonl');
@@ -303,7 +314,17 @@ export async function writeFactsToFence(
       let body: string;
       if (existsSync(filePath)) {
         body = readFileSync(filePath, 'utf-8');
+        if (target.expectedFileSha256) {
+          const currentHash = createHash('sha256').update(body).digest('hex');
+          if (currentHash !== target.expectedFileSha256) {
+            recordWriteFailure(target.slug, target.sourceId, ['stale_at_commit'], filePath);
+            return { inserted: 0, ids: [], staleAtCommit: true };
+          }
+        }
       } else {
+        if (target.requireExisting) {
+          return { inserted: 0, ids: [], sourceMissing: true };
+        }
         // Stub-creation guard. Phantom entity pages at the brain root were
         // being spawned when resolveEntitySlug fell through to a bare
         // slugify because pg_trgm scored too low on short bare names. The
@@ -364,18 +385,27 @@ export async function writeFactsToFence(
       //    (pre-v51 brain without the fence columns, or a transient DB error):
       //    a fence write must not become impossible just because the counter
       //    hint is unavailable.
+      const { facts: existingFenceFacts } = parseFactsFence(body);
+      // A page without a fence can still have rows left by an older DB-only
+      // extraction path. Materializing its first canonical fence replaces
+      // those non-conversation rows in the same transaction as the inserts.
+      // Starting at row 1 is safe because the replacement owns that page
+      // coordinate; cli:* conversation rows remain outside fence ownership.
+      let replaceDbOnlyPage = false;
       let dbMaxRowNum = 0;
       try {
-        const rows = await engine.executeRaw<{ max_row_num: number | null }>(
-          `SELECT MAX(row_num) AS max_row_num FROM facts
+        const rows = await engine.executeRaw<{ max_row_num: number | null; replaceable: number | string }>(
+          `SELECT MAX(row_num) AS max_row_num,
+                  COUNT(*) FILTER (WHERE COALESCE(source, '') NOT LIKE 'cli:%') AS replaceable
+             FROM facts
             WHERE source_id = $1 AND source_markdown_slug = $2`,
           [target.sourceId, target.slug],
         );
-        dbMaxRowNum = Number(rows[0]?.max_row_num ?? 0);
+        replaceDbOnlyPage = existingFenceFacts.length === 0 && Number(rows[0]?.replaceable ?? 0) > 0;
+        dbMaxRowNum = replaceDbOnlyPage ? 0 : Number(rows[0]?.max_row_num ?? 0);
       } catch {
         dbMaxRowNum = 0;
       }
-      const { facts: existingFenceFacts } = parseFactsFence(body);
       const fileMaxRowNum = existingFenceFacts.length > 0
         ? Math.max(...existingFenceFacts.map(f => f.rowNum))
         : 0;
@@ -398,6 +428,7 @@ export async function writeFactsToFence(
           validUntil:  f.validUntil ? f.validUntil.toISOString().slice(0, 10) : undefined,
           source:      f.source,
           context:     f.context ?? undefined,
+          originProfile: f.originProfile,
         });
         body = updated;
         assignedRowNums.push(rowNum);
@@ -446,9 +477,16 @@ export async function writeFactsToFence(
         ...row,
         embedding:      facts[i].embedding,
         source_session: facts[i].sessionId,
+        origin_profile: facts[i].originProfile ?? row.origin_profile ?? null,
       }));
 
-      const result = await engine.insertFacts(enriched, { source_id: target.sourceId }); // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
+      const result = await engine.insertFacts( // gbrain-allow-direct-insert: writeFactsToFence is the markdown-first reconcile path; runs only after the atomic fence write commits
+        enriched,
+        { source_id: target.sourceId },
+        replaceDbOnlyPage
+          ? { deleteForPageFirst: { slug: target.slug, excludeSourcePrefixes: ['cli:'] } }
+          : undefined,
+      );
       // v0.46 (#3014) — an unresolvable `superseded by #N` reference (self
       // / dangling / struck target) leaves superseded_by NULL; log it rather
       // than swallow it. The row still lands (expired_at set for struck
@@ -468,7 +506,7 @@ export async function writeFactsToFence(
       }
       return { inserted: result.inserted, ids: result.ids };
     },
-    { timeoutMs: 5_000 },
+    { timeoutMs: 5_000, sourceId: target.sourceId },
   );
 }
 

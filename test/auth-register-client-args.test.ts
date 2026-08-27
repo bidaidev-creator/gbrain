@@ -11,10 +11,21 @@
  */
 
 import { describe, test, expect } from 'bun:test';
-import { parseRegisterClientArgs } from '../src/commands/auth.ts';
+import { parseRegisterClientArgs, withLocalRegisterOrigin } from '../src/commands/auth.ts';
 import { assertAllowedScopes, parseScopeString } from '../src/core/scope.ts';
 
 describe('parseRegisterClientArgs', () => {
+  test('local registration inherits Hermes profile unless explicitly overridden', () => {
+    const inherited = withLocalRegisterOrigin(parseRegisterClientArgs([]), { HERMES_PROFILE: 'Profile-B' });
+    expect(inherited.originProfile).toBe('profile-b');
+
+    const explicit = withLocalRegisterOrigin(
+      parseRegisterClientArgs(['--origin-profile', 'default']),
+      { HERMES_PROFILE: 'Profile-B' },
+    );
+    expect(explicit.originProfile).toBe('default');
+  });
+
   test('empty args → all defaults', () => {
     const out = parseRegisterClientArgs([]);
     expect(out.grantTypes).toEqual(['client_credentials']);
@@ -113,6 +124,11 @@ describe('parseRegisterClientArgs', () => {
   test('--source scopes the OAuth client', () => {
     const out = parseRegisterClientArgs(['--source', 'dept-x']);
     expect(out.sourceId).toBe('dept-x');
+  });
+
+  test('--origin-profile normalizes the durable profile identity', () => {
+    const out = parseRegisterClientArgs(['--origin-profile', 'PROFILE-B']);
+    expect(out.originProfile).toBe('profile-b');
   });
 
   test('--federated-read comma-separated → array', () => {

@@ -1657,7 +1657,7 @@ export class PGLiteEngine implements BrainEngine {
     params.push(anchorSourceId);
     const anchorParamIdx = params.length;
     const { rows } = await this.db.query(
-      `SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, deleted_at,
+      `SELECT id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, origin_profile, created_at, updated_at, deleted_at,
               effective_date, effective_date_source,
               source_kind, source_uri, ingested_via, ingested_at,
               contextual_retrieval_mode
@@ -1738,6 +1738,7 @@ export class PGLiteEngine implements BrainEngine {
     // v0.32.7 CJK wave: chunker_version + source_path columns.
     const chunkerVersion = page.chunker_version ?? null;
     const sourcePath = page.source_path ?? null;
+    const originProfile = page.origin_profile ?? null;
     // v0.39.3.0 provenance write-through (WARN-8 + CV12). Mirrors postgres-engine.ts.
     // Server stamps `ingested_at = now()` ONLY when any provenance field is being
     // written this call. COALESCE-preserve UPDATE keeps the prior first-write
@@ -1747,15 +1748,18 @@ export class PGLiteEngine implements BrainEngine {
     const ingestedVia = page.ingested_via ?? null;
     const ingestedAt = (sourceKind || sourceUri || ingestedVia) ? new Date().toISOString() : null;
     const { rows } = await this.db.query(
-      `INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, source_kind, source_uri, ingested_via, ingested_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now(), $10::timestamptz, $11, $12, COALESCE($13, ${MARKDOWN_CHUNKER_VERSION}), $14, $15, $16, $17, $18::timestamptz)
+      `INSERT INTO pages (source_id, slug, type, page_kind, title, compiled_truth, timeline, frontmatter, content_hash, updated_at, effective_date, effective_date_source, import_filename, chunker_version, source_path, origin_profile, source_kind, source_uri, ingested_via, ingested_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, now(), $10::timestamptz, $11, $12, COALESCE($13, ${MARKDOWN_CHUNKER_VERSION}), $14, $15, $16, $17, $18, $19::timestamptz)
        ON CONFLICT (source_id, slug) DO UPDATE SET
          type = EXCLUDED.type,
          page_kind = EXCLUDED.page_kind,
          title = EXCLUDED.title,
          compiled_truth = EXCLUDED.compiled_truth,
          timeline = EXCLUDED.timeline,
-         frontmatter = EXCLUDED.frontmatter,
+         frontmatter = CASE
+           WHEN pages.origin_profile IS NULL THEN EXCLUDED.frontmatter - 'origin_profile'
+           ELSE EXCLUDED.frontmatter || jsonb_build_object('origin_profile', pages.origin_profile)
+         END,
          content_hash = EXCLUDED.content_hash,
          updated_at = now(),
          deleted_at = NULL,
@@ -1764,12 +1768,13 @@ export class PGLiteEngine implements BrainEngine {
          import_filename       = COALESCE(EXCLUDED.import_filename,       pages.import_filename),
          chunker_version       = COALESCE(EXCLUDED.chunker_version,       pages.chunker_version),
          source_path           = COALESCE(EXCLUDED.source_path,           pages.source_path),
+         origin_profile        = pages.origin_profile,
          source_kind           = COALESCE(EXCLUDED.source_kind,           pages.source_kind),
          source_uri            = COALESCE(EXCLUDED.source_uri,            pages.source_uri),
          ingested_via          = COALESCE(EXCLUDED.ingested_via,          pages.ingested_via),
          ingested_at           = COALESCE(EXCLUDED.ingested_at,           pages.ingested_at)
-       RETURNING id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, source_kind, source_uri, ingested_via, ingested_at`,
-      [sourceId, slug, page.type, pageKind, sanitizeText(page.title), sanitizeText(page.compiled_truth), sanitizeText(page.timeline || ''), JSON.stringify(frontmatter), hash, effectiveDate, effectiveDateSource, importFilename, chunkerVersion, sourcePath, sourceKind, sourceUri, ingestedVia, ingestedAt]
+       RETURNING id, source_id, slug, type, title, compiled_truth, timeline, frontmatter, content_hash, created_at, updated_at, effective_date, effective_date_source, import_filename, origin_profile, source_kind, source_uri, ingested_via, ingested_at`,
+      [sourceId, slug, page.type, pageKind, sanitizeText(page.title), sanitizeText(page.compiled_truth), sanitizeText(page.timeline || ''), JSON.stringify(frontmatter), hash, effectiveDate, effectiveDateSource, importFilename, chunkerVersion, sourcePath, originProfile, sourceKind, sourceUri, ingestedVia, ingestedAt]
     );
     // PGLite can return zero rows from INSERT ... ON CONFLICT DO UPDATE ...
     // RETURNING in no-op/trigger edge cases, which made rowToPage(undefined)
@@ -2402,7 +2407,7 @@ export class PGLiteEngine implements BrainEngine {
     const keywordSql =
       `WITH ranked AS (
          SELECT
-           p.slug, p.id as page_id, p.title, p.type, p.source_id,
+           p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
            p.effective_date, p.effective_date_source,
            CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL
              THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,
@@ -2526,7 +2531,7 @@ export class PGLiteEngine implements BrainEngine {
     // compiled_truth chunk still surface (unlike the keyword arm's filter).
     const titlesSql =
       `SELECT
-         p.slug, p.id as page_id, p.title, p.type, p.source_id,
+         p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
          p.effective_date, p.effective_date_source,
          COALESCE(rep.id, 0) as chunk_id,
          COALESCE(rep.chunk_index, 0) as chunk_index,
@@ -2685,7 +2690,7 @@ export class PGLiteEngine implements BrainEngine {
 
     const { rows } = await this.db.query(
       `SELECT
-         p.slug, p.id as page_id, p.title, p.type, p.source_id,
+         p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile,
          p.effective_date, p.effective_date_source,
          CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL
            THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,
@@ -2823,7 +2828,7 @@ export class PGLiteEngine implements BrainEngine {
       return tx.query(
       `WITH hnsw_candidates AS (
          SELECT
-           p.slug, p.id as page_id, p.title, p.type, p.source_id, p.updated_at,
+           p.slug, p.id as page_id, p.title, p.type, p.source_id, p.origin_profile, p.updated_at,
            p.effective_date, p.effective_date_source,
            CASE WHEN NULLIF(regexp_replace(p.frontmatter->>'message_id', '^[[:space:]]+|[[:space:]]+$', '', 'g'), '') IS NOT NULL
              THEN p.frontmatter->>'message_id' END AS message_id, p.frontmatter->>'thread_id' AS thread_id,
@@ -2850,7 +2855,7 @@ export class PGLiteEngine implements BrainEngine {
        -- postgres-engine + the keyword path so they cannot drift.
        ${buildBestPerPagePoolCte('scored')}
        SELECT
-         bpp.slug, bpp.page_id, bpp.title, bpp.type, bpp.source_id,
+         bpp.slug, bpp.page_id, bpp.title, bpp.type, bpp.source_id, bpp.origin_profile,
          bpp.effective_date, bpp.effective_date_source,
          bpp.message_id, bpp.thread_id, bpp.source_subject,
          bpp.chunk_id, bpp.chunk_index, bpp.chunk_text, bpp.chunk_source,

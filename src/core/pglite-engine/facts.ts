@@ -33,6 +33,7 @@ export async function insertFact(
     const entitySlug = input.entity_slug ?? null;
     const context = input.context ?? null;
     const sourceSession = input.source_session ?? null;
+    const originProfile = input.origin_profile ?? null;
     const embedding = input.embedding ?? null;
     const embeddedAt = embedding ? new Date() : null;
     const embedStr = embedding ? toPgVectorLiteral(embedding) : null;
@@ -52,25 +53,25 @@ export async function insertFact(
                  source_id, entity_slug, fact, kind, visibility, notability, context,
                  valid_from, valid_until, source, source_session, confidence,
                  embedding, embedded_at,
-                 claim_metric, claim_value, claim_unit, claim_period
+                 claim_metric, claim_value, claim_unit, claim_period, origin_profile
                ) VALUES (
                  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
                  NULL, NULL,
-                 $13, $14, $15, $16
+                 $13, $14, $15, $16, $17
                ) RETURNING id`
             : `INSERT INTO facts (
                  source_id, entity_slug, fact, kind, visibility, notability, context,
                  valid_from, valid_until, source, source_session, confidence,
                  embedding, embedded_at,
-                 claim_metric, claim_value, claim_unit, claim_period
+                 claim_metric, claim_value, claim_unit, claim_period, origin_profile
                ) VALUES (
                  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
                  $13::vector, $14,
-                 $15, $16, $17, $18
+                 $15, $16, $17, $18, $19
                ) RETURNING id`,
           embedStr === null
-            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod]
-            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod],
+            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod, originProfile]
+            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod, originProfile],
         );
         const newId = ins.rows[0].id;
         await tx.query(
@@ -89,25 +90,25 @@ export async function insertFact(
              source_id, entity_slug, fact, kind, visibility, notability, context,
              valid_from, valid_until, source, source_session, confidence,
              embedding, embedded_at,
-             claim_metric, claim_value, claim_unit, claim_period
+             claim_metric, claim_value, claim_unit, claim_period, origin_profile
            ) VALUES (
              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
              NULL, NULL,
-             $13, $14, $15, $16
+             $13, $14, $15, $16, $17
            ) RETURNING id`
         : `INSERT INTO facts (
              source_id, entity_slug, fact, kind, visibility, notability, context,
              valid_from, valid_until, source, source_session, confidence,
              embedding, embedded_at,
-             claim_metric, claim_value, claim_unit, claim_period
+             claim_metric, claim_value, claim_unit, claim_period, origin_profile
            ) VALUES (
              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
              $13::vector, $14,
-             $15, $16, $17, $18
+             $15, $16, $17, $18, $19
            ) RETURNING id`,
       embedStr === null
-        ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod]
-        : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod],
+        ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, claimMetric, claimValue, claimUnit, claimPeriod, originProfile]
+        : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, input.source, sourceSession, confidence, embedStr, embeddedAt, claimMetric, claimValue, claimUnit, claimPeriod, originProfile],
     );
     return { id: ins.rows[0].id, status: 'inserted' };
   }
@@ -189,6 +190,7 @@ export async function insertFacts(
         const entitySlug = input.entity_slug ?? null;
         const context = input.context ?? null;
         const sourceSession = input.source_session ?? null;
+        const originProfile = input.origin_profile ?? null;
         const embedding = input.embedding ?? null;
         const embeddedAt = embedding ? new Date() : null;
         const embedStr = embedding ? toPgVectorLiteral(embedding) : null;
@@ -212,13 +214,13 @@ export async function insertFacts(
                  embedding, embedded_at,
                  row_num, source_markdown_slug,
                  claim_metric, claim_value, claim_unit, claim_period,
-                 event_type
+                 event_type, origin_profile
                ) VALUES (
                  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
                  NULL, $14,
                  $15, $16,
                  $17, $18, $19, $20,
-                 $21
+                 $21, $22
                )
                ON CONFLICT (source_id, source_markdown_slug, row_num)
                WHERE row_num IS NOT NULL
@@ -230,21 +232,21 @@ export async function insertFacts(
                  embedding, embedded_at,
                  row_num, source_markdown_slug,
                  claim_metric, claim_value, claim_unit, claim_period,
-                 event_type
+                 event_type, origin_profile
                ) VALUES (
                  $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
                  $14::vector, $15,
                  $16, $17,
                  $18, $19, $20, $21,
-                 $22
+                 $22, $23
                )
                ON CONFLICT (source_id, source_markdown_slug, row_num)
                WHERE row_num IS NOT NULL
                DO NOTHING
                RETURNING id`,
           embedStr === null
-            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType]
-            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embedStr, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType],
+            ? [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile]
+            : [ctx.source_id, entitySlug, input.fact, kind, visibility, notability, context, validFrom, validUntil, expiredAt, input.source, sourceSession, confidence, embedStr, embeddedAt, input.row_num, input.source_markdown_slug, claimMetric, claimValue, claimUnit, claimPeriod, eventType, originProfile],
         );
         if (ins.rows[0]) out.push(ins.rows[0].id);
         rowIds.push(ins.rows[0] ? Number(ins.rows[0].id) : null);
@@ -676,6 +678,7 @@ interface FactRowSqlShape {
   consolidated_into: number | null;
   source: string;
   source_session: string | null;
+  origin_profile: string | null;
   confidence: number;
   embedding: string | number[] | Float32Array | null;
   embedded_at: Date | string | null;
@@ -720,6 +723,7 @@ function rowToFact(row: FactRowSqlShape): FactRow {
     consolidated_into: row.consolidated_into == null ? null : Number(row.consolidated_into),
     source: row.source,
     source_session: row.source_session,
+    origin_profile: row.origin_profile ?? null,
     confidence: Number(row.confidence),
     embedding,
     embedded_at: toDate(row.embedded_at),

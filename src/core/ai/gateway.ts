@@ -1692,6 +1692,34 @@ const MIN_SUB_BATCH = 1;
 export const NO_BATCH_CAP_SUB_BATCH_ITEMS = 16;
 
 /**
+ * Resolve the effective per-request item ceiling. The environment setting is
+ * an opt-in deployment constraint, not a replacement for provider recipes:
+ * whenever both exist, the stricter positive integer wins. Invalid values are
+ * ignored so recipe/default safety remains intact and cap-less hosted
+ * providers retain their existing throughput when the variable is unset.
+ *
+ * @internal exported for focused batching tests.
+ */
+export function resolveEmbedBatchItemCap(
+  recipeCap: number | undefined,
+  defaultCap: number | undefined,
+  envValue: string | undefined,
+): number | undefined {
+  const caps: number[] = [];
+  for (const candidate of [recipeCap, defaultCap]) {
+    if (Number.isFinite(candidate) && (candidate as number) > 0) {
+      caps.push(Math.floor(candidate as number));
+    }
+  }
+  if (envValue !== undefined && envValue.trim() !== '') {
+    const parsed = Number(envValue);
+    const floored = Math.floor(parsed);
+    if (Number.isFinite(parsed) && parsed > 0 && floored > 0) caps.push(floored);
+  }
+  return caps.length > 0 ? Math.min(...caps) : undefined;
+}
+
+/**
  * Embed many texts. Truncates to MAX_CHARS, then dispatches based on whether
  * the recipe declares a per-batch token budget.
  *
@@ -1846,9 +1874,11 @@ export async function embed(texts: string[], opts?: EmbedOpts): Promise<Float32A
   // succeed. Default those recipes to a conservative item cap so the per-call
   // timeout bounds a fixed amount of work; an explicit max_batch_items still
   // wins.
-  const maxBatchItems =
-    embedding?.max_batch_items ??
-    (embedding?.no_batch_cap === true ? NO_BATCH_CAP_SUB_BATCH_ITEMS : undefined);
+  const maxBatchItems = resolveEmbedBatchItemCap(
+    embedding?.max_batch_items,
+    embedding?.no_batch_cap === true ? NO_BATCH_CAP_SUB_BATCH_ITEMS : undefined,
+    cfg.env.GBRAIN_AI_EMBED_MAX_BATCH_ITEMS,
+  );
   const batches = maxBatchItems
     ? tokenBatches.flatMap(b => capBatchItems(b, maxBatchItems))
     : tokenBatches;

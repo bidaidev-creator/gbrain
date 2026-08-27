@@ -10,6 +10,9 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runFactsBackstop } from '../src/core/facts/backstop.ts';
 import type { FactsBackstopCtx } from '../src/core/facts/backstop.ts';
@@ -21,6 +24,7 @@ import {
   type ChatResult,
 } from '../src/core/ai/gateway.ts';
 import { __resetFactsQueueForTests } from '../src/core/facts/queue.ts';
+import { markShortLivedCliProcess, __resetShortLivedCliForTests } from '../src/core/facts/cli-process-mode.ts';
 
 let engine: PGLiteEngine;
 
@@ -38,6 +42,7 @@ afterEach(() => {
   __setChatTransportForTests(null);
   resetGateway();
   __resetFactsQueueForTests();
+  __resetShortLivedCliForTests();
 });
 
 const LONG_BODY = 'this is a real meeting note longer than 80 chars '.repeat(3);
@@ -118,6 +123,25 @@ describe('runFactsBackstop — eligibility + kill-switch gates', () => {
 });
 
 describe('runFactsBackstop — mode: inline', () => {
+  test('rejects a canonical file revision that changed before execution', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-facts-stale-'));
+    const page = meetingPage('meetings/stale-inline');
+    const filePath = join(root, `${page.slug}.md`);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, 'new canonical bytes');
+    try {
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+      const r = await runFactsBackstop(page, makeCtx({
+        mode: 'inline',
+        sourceFileSha256: '0'.repeat(64),
+      }));
+      expect(r.mode).toBe('inline');
+      if (r.mode === 'inline') expect(r.skipped).toBe('stale_source_file_revision');
+    } finally {
+      await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   test('inserts the LLM-extracted facts and returns counts', async () => {
     chatStub([
       { fact: 'mode-inline-event-1', kind: 'event', notability: 'high', entity: 'people/alice-example' },
@@ -232,6 +256,35 @@ describe('runFactsBackstop — mode: inline', () => {
 });
 
 describe('runFactsBackstop — mode: queue', () => {
+  test('durable job carries canonical revision, isolated queue, origin, and bounded timeout', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-facts-v2-'));
+    const page = meetingPage('meetings/v2-queue');
+    const filePath = join(root, `${page.slug}.md`);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, page.compiled_truth);
+    try {
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+      markShortLivedCliProcess();
+      const r = await runFactsBackstop(page, makeCtx({ originProfile: 'profile-b' }));
+      expect(r.mode).toBe('queue');
+      const jobs = await engine.executeRaw<{
+        data: Record<string, unknown>; idempotency_key: string; origin_profile: string | null;
+        queue: string; timeout_ms: number;
+      }>(`SELECT data, idempotency_key, origin_profile, queue, timeout_ms
+            FROM minion_jobs WHERE name = 'facts-absorb-v2' ORDER BY id DESC LIMIT 1`);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.queue).toBe('facts-provenance-v2-live');
+      expect(jobs[0]?.timeout_ms).toBe(600_000);
+      expect(jobs[0]?.origin_profile).toBe('profile-b');
+      expect(jobs[0]?.data.provenanceVersion).toBe(2);
+      expect(jobs[0]?.data.compiledTruthSha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(jobs[0]?.data.canonicalFileSha256).toMatch(/^[a-f0-9]{64}$/);
+      expect(jobs[0]?.idempotency_key).toStartWith('facts-absorb:v2:default:origin:known:profile-b:');
+    } finally {
+      await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
   test('default mode is queue; returns enqueued: true', async () => {
     chatStub([{ fact: 'queue-default-1', kind: 'event', notability: 'high', entity: 'people/queue-test' }]);
     const r = await runFactsBackstop(meetingPage(), makeCtx());  // no mode → default 'queue'
@@ -288,6 +341,42 @@ describe('runFactsBackstop — dedup fast-path', () => {
       // Real production has embeddings via gateway — covered by E2E in a
       // future test that points at a configured chat+embed gateway.
       expect(r2.inserted + r2.duplicate).toBe(1);
+    }
+  });
+});
+
+describe('runFactsBackstop — page-triggered provenance routing', () => {
+  test('anchors extracted facts to the originating page, not a model-selected neighbor', async () => {
+    const { createHash } = await import('node:crypto');
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-facts-anchor-'));
+    const sourceSlug = 'meetings/source-anchor';
+    const sourcePath = join(root, `${sourceSlug}.md`);
+    const neighborPath = join(root, 'readme.md');
+    const sourceBody = '# Source Anchor\n\nCanonical source text.\n';
+    const neighborBody = '# README\n\nNeighbor sentinel.\n';
+    mkdirSync(dirname(sourcePath), { recursive: true });
+    writeFileSync(sourcePath, sourceBody);
+    writeFileSync(neighborPath, neighborBody);
+    try {
+      await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+      await engine.putPage('readme', {
+        type: 'note', title: 'README', compiled_truth: neighborBody, timeline: '', frontmatter: {},
+      });
+      chatStub([{ fact: 'the source owns this fact', kind: 'fact', notability: 'high', entity: 'readme' }]);
+      const r = await runFactsBackstop(
+        { slug: sourceSlug, type: 'meeting', compiled_truth: LONG_BODY, frontmatter: {} },
+        makeCtx({
+          mode: 'inline',
+          sourceFileSha256: createHash('sha256').update(sourceBody).digest('hex'),
+        }),
+      );
+      expect(r.mode).toBe('inline');
+      if (r.mode === 'inline') expect(r.inserted).toBe(1);
+      expect(readFileSync(neighborPath, 'utf8')).toBe(neighborBody);
+      expect(readFileSync(sourcePath, 'utf8')).toContain('the source owns this fact');
+    } finally {
+      await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

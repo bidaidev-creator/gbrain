@@ -12,6 +12,7 @@ import { disabledOpsForPublishGates } from './publish-gates.ts';
 import type { Operation } from '../core/operations.ts';
 import { getBrainHotMemoryMeta } from '../core/facts/meta-hook.ts';
 import { loadConfig } from '../core/config.ts';
+import { resolveLocalOriginProfile } from '../core/origin-profile.ts';
 import { gcSessionContextState } from '../core/context/session-state.ts';
 import { bindResolveIpcForServe } from './resolve-ipc-binding.ts';
 
@@ -165,6 +166,7 @@ export async function startMcpServer(engine: BrainEngine, opts: { surface?: McpS
       // instead of throwing unknown_transport. Trust posture unchanged —
       // stdio stays remote/untrusted.
       transport: 'stdio',
+      originProfile: resolveLocalOriginProfile(),
       takesHoldersAllowList: ['world'],
       ...(sessionId ? { sessionId } : {}),
       sourceId: sourceScope.sourceId,

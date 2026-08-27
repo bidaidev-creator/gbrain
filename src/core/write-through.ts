@@ -239,6 +239,7 @@ export async function resolvePageWriteTarget(
   engine: BrainEngine,
   slug: string,
   sourceId: string,
+  opts: { pathSlug?: string; ignoreRecordedPath?: boolean } = {},
 ): Promise<PageWriteTarget> {
   let filePath: string;
   let writeRoot: string;
@@ -253,12 +254,23 @@ export async function resolvePageWriteTarget(
   const rawLocalPath = srcRows[0]?.local_path ?? null;
   const sourceLocalPath = rawLocalPath ? msysToNativePath(rawLocalPath) : null;
 
-  const pathRows = await engine.executeRaw<{ source_path: string | null; source_uri: string | null }>(
-    `SELECT source_path, source_uri FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL LIMIT 1`,
+  const pathRows = await engine.executeRaw<{
+    source_path: string | null;
+    source_uri: string | null;
+    source_kind: string | null;
+  }>(
+    `SELECT source_path, source_uri, source_kind
+       FROM pages
+      WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL
+      LIMIT 1`,
     [sourceId, slug],
   );
-  const recordedPath = sanitizeRecordedSourcePath(pathRows[0]?.source_path);
-  const recordedUri = pathRows[0]?.source_uri ?? null;
+  const pathSlug = opts.pathSlug
+    ?? (pathRows[0]?.source_kind === 'mcp:put_page' && !slug.includes('/')
+      ? `mcp/pages/${slug}`
+      : slug);
+  const recordedPath = opts.ignoreRecordedPath ? null : sanitizeRecordedSourcePath(pathRows[0]?.source_path);
+  const recordedUri = opts.ignoreRecordedPath ? null : (pathRows[0]?.source_uri ?? null);
 
   if (sourceLocalPath) {
     if (!existsSync(sourceLocalPath) || !statSync(sourceLocalPath).isDirectory()) {
@@ -266,8 +278,8 @@ export async function resolvePageWriteTarget(
     }
     filePath = recordedPath
       // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- result passes isWriteTargetContained before any write (#4204/#4289 guard)
-      ? resolveSourceLocalFilePath(sourceLocalPath, recordedPath) ?? join(sourceLocalPath, `${slug}.md`)
-      : join(sourceLocalPath, recordedPathFromFileUri(recordedUri, sourceLocalPath) ?? `${slug}.md`); // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- result passes isWriteTargetContained before any write (#4204/#4289 guard)
+      ? resolveSourceLocalFilePath(sourceLocalPath, recordedPath) ?? join(sourceLocalPath, `${pathSlug}.md`)
+      : join(sourceLocalPath, recordedPathFromFileUri(recordedUri, sourceLocalPath) ?? `${pathSlug}.md`); // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- result passes isWriteTargetContained before any write (#4204/#4289 guard)
     writeRoot = sourceLocalPath;
   } else {
     const repoPath = await engine.getConfig('sync.repo_path');
@@ -288,7 +300,7 @@ export async function resolvePageWriteTarget(
     }
     const pageRoot = sourceId === 'default' ? repoPath : join(repoPath, '.sources', sourceId);
     const knownPath = recordedPath ?? recordedPathFromFileUri(recordedUri, pageRoot);
-    filePath = knownPath ? join(pageRoot, knownPath) : resolvePageFilePath(repoPath, slug, sourceId);
+    filePath = knownPath ? join(pageRoot, knownPath) : resolvePageFilePath(repoPath, pathSlug, sourceId);
     writeRoot = repoPath;
   }
 
@@ -325,20 +337,37 @@ export async function writePageThrough(
     if (await isWriteThroughDisabled(engine)) {
       return { written: false, skipped: 'disabled_by_config' };
     }
-    const target = await resolvePageWriteTarget(engine, slug, sourceId);
+    let target = await resolvePageWriteTarget(engine, slug, sourceId);
     if (!target.ok) {
       return { written: false, skipped: target.skipped };
     }
-    const { filePath, writeRoot } = target;
-
     const writtenPage = await engine.getPage(slug, { sourceId });
     if (!writtenPage) {
       return { written: false, skipped: 'page_not_found_after_write' };
     }
 
+    // Root-level MCP pages get a dedicated filesystem namespace that can be
+    // sealed independently. The database slug remains stable; an explicit
+    // frontmatter slug makes sync round-trip that identity from the nested
+    // artifact. Existing namespaced and non-MCP paths remain unchanged.
+    const fileSlug = writtenPage.source_kind === 'mcp:put_page' && !slug.includes('/')
+      ? `mcp/pages/${slug}`
+      : slug;
+    if (fileSlug !== slug) {
+      target = await resolvePageWriteTarget(engine, slug, sourceId, {
+        pathSlug: fileSlug,
+        ignoreRecordedPath: true,
+      });
+      if (!target.ok) return { written: false, skipped: target.skipped };
+    }
+    const { filePath, writeRoot } = target;
+
     const tags = await engine.getTags(slug, { sourceId });
     const md = serializePageToMarkdown(writtenPage, tags, {
-      frontmatterOverrides: opts.frontmatterOverrides,
+      frontmatterOverrides: {
+        ...opts.frontmatterOverrides,
+        ...(fileSlug !== slug ? { slug } : {}),
+      },
     });
 
     // #2831: two distinct DB slugs differing only by case (FOO vs foo) resolve

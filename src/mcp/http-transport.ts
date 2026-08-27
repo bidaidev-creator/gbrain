@@ -39,6 +39,7 @@ import { loadConfig } from '../core/config.ts';
 import { buildDefaultLimiters, type RateLimiter } from './rate-limit.ts';
 import { sqlQueryForEngine } from '../core/sql-query.ts';
 import { parseLegacyTokenScope, parseTakesHoldersAllowList, coerceLegacyPermissions } from '../core/legacy-token-scope.ts';
+import { normalizeOriginProfile } from '../core/origin-profile.ts';
 export { parseLegacyTokenScope };
 
 const DEFAULT_BODY_CAP = 1024 * 1024; // 1 MiB
@@ -259,6 +260,7 @@ export async function startHttpTransport(opts: HttpTransportOptions) {
         token,
         clientId: rowId,
         clientName: rowName,
+        originProfile: normalizeOriginProfile(perms?.origin_profile),
         scopes: [],
         sourceId,
         ...(allowedSources ? { allowedSources } : {}),

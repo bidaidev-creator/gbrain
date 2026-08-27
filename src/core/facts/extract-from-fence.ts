@@ -239,6 +239,7 @@ export function extractFactsFromFenceText(
       valid_until: validUntil,
       expired_at: expiredAt,
       source: f.source ?? FENCE_SOURCE_DEFAULT,
+      origin_profile: f.originProfile ?? null,
       confidence: f.confidence,
       row_num: f.rowNum,
       source_markdown_slug: slug,

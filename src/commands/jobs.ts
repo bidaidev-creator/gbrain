@@ -4,6 +4,7 @@
  */
 
 import type { BrainEngine } from '../core/engine.ts';
+import { createHash } from 'node:crypto';
 import type { FactsBackstopResult } from '../core/facts/backstop.ts';
 // Leaf module (no flag surface of its own) — see that file for why this
 // isn't imported from extract-conversation-facts.ts directly (#4135).
@@ -103,7 +104,7 @@ const GATEWAY_REFRESH_JOB_NAMES = new Set([
   'embed',
   'extract-conversation-facts',
   'enrich',
-  'facts-absorb',
+  'facts-absorb-v2',
   'contextual_reindex_per_chunk',
   'autopilot-cycle',
   'synthesize',
@@ -2476,17 +2477,46 @@ export async function registerBuiltinHandlers(
   // in `gbrain jobs list --status failed`. In the gateway-refresh set (model
   // config re-stamped per job). #4310: wrapped in the provider-halt cooldown
   // (llm-halt-cooldown.ts) — a globally-broken provider defers the queue.
-  registerBuiltinJob(worker, engine, 'facts-absorb', withFactsAbsorbHaltCooldown(async (job) => {
+  registerBuiltinJob(worker, engine, 'facts-absorb-v2', withFactsAbsorbHaltCooldown(async (job) => {
     const slug = typeof job.data.slug === 'string' ? job.data.slug : '';
     if (!slug) throw new Error('facts-absorb job requires data.slug');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : 'default';
     const page = await engine.getPage(slug, { sourceId });
     if (!page) return { skipped: 'page_missing', slug, sourceId };
+    const expectedHash = typeof job.data.compiledTruthSha256 === 'string'
+      ? job.data.compiledTruthSha256
+      : null;
+    const canonicalFileSha256 = typeof job.data.canonicalFileSha256 === 'string'
+      ? job.data.canonicalFileSha256
+      : null;
+    if (
+      job.data.provenanceVersion !== 2 ||
+      !expectedHash ||
+      !canonicalFileSha256 ||
+      !/^[a-f0-9]{64}$/.test(expectedHash) ||
+      !/^[a-f0-9]{64}$/.test(canonicalFileSha256)
+    ) {
+      return { skipped: 'missing_provenance', slug, sourceId };
+    }
+    if (createHash('sha256').update(page.compiled_truth).digest('hex') !== expectedHash) {
+      return { skipped: 'stale_source_revision', slug, sourceId };
+    }
     const { runFactsBackstop } = await import('../core/facts/backstop.ts');
     const KNOWN_SOURCES = ['sync:import', 'mcp:put_page', 'mcp:extract_facts', 'file_upload', 'code_import'] as const;
     const source = (KNOWN_SOURCES as readonly string[]).includes(job.data.source as string)
       ? (job.data.source as typeof KNOWN_SOURCES[number])
       : 'mcp:put_page';
+    // Disabled-state pilot escape hatch: deliberately bounded to one exact
+    // persisted job on the sealed frozen queue. Neither an ID match on the
+    // live/default queue nor another frozen job can bypass the kill switch.
+    let overrideDisabled = false;
+    if (process.env.GBRAIN_FACTS_V2_PILOT_JOB_ID === String(job.id)) {
+      const rows = await engine.executeRaw<{ queue: string }>(
+        'SELECT queue FROM minion_jobs WHERE id = $1',
+        [job.id],
+      );
+      overrideDisabled = rows[0]?.queue === 'facts-provenance-v2-frozen';
+    }
     const result = await runFactsBackstop(
       {
         slug: page.slug,
@@ -2498,10 +2528,13 @@ export async function registerBuiltinHandlers(
         engine,
         sourceId,
         sessionId: typeof job.data.sessionId === 'string' ? job.data.sessionId : null,
+        originProfile: page.origin_profile ?? undefined,
         source,
         mode: 'inline',
         notabilityFilter: job.data.notabilityFilter === 'high-only' ? 'high-only' : 'all',
         visibility: job.data.visibility === 'world' ? 'world' : 'private',
+        sourceFileSha256: canonicalFileSha256,
+        overrideDisabled,
         ...(typeof job.data.model === 'string' && job.data.model ? { model: job.data.model } : {}),
       },
     ).catch(async (err: unknown) => {

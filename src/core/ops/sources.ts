@@ -30,7 +30,7 @@ const whoami: Operation = {
     // of `ctx.remote === false`. Empty scopes array forces clients to
     // special-case `transport: 'local'` explicitly.
     if (ctx.remote === false) {
-      return { transport: 'local', scopes: [] };
+      return { transport: 'local', origin_profile: ctx.originProfile ?? null, scopes: [] };
     }
     // #1061: stdio MCP is remote/untrusted by design but has no per-token
     // auth (local pipe) — a known transport, not a bug. Report it instead of
@@ -61,6 +61,7 @@ const whoami: Operation = {
         // widens nothing; absent grants serialize fail-closed (null / []).
         source_id: ctx.auth.sourceId ?? null,
         federated_read: ctx.auth.allowedSources ?? [],
+        origin_profile: ctx.auth.originProfile ?? null,
       };
     }
     return {
@@ -68,6 +69,7 @@ const whoami: Operation = {
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
       expires_at: null,
+      origin_profile: ctx.auth.originProfile ?? null,
     };
   },
   cliHints: { name: 'whoami' },

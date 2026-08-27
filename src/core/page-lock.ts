@@ -39,6 +39,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { gbrainPath } from './config.ts';
+import { validateSlug } from './utils.ts';
 
 const LOCK_TTL_MS = 5 * 60 * 1000; // 5 minutes — matches eng-review fold spec
 
@@ -58,10 +59,16 @@ export interface AcquirePageLockOpts {
   pollMs?: number;
   /** Override lock root for tests. */
   lockRoot?: string;
+  /** Optional source coordinate so equal slugs in different sources do not contend. */
+  sourceId?: string;
 }
 
-function lockPathFor(slug: string, lockRoot?: string): string {
-  const sha = createHash('sha256').update(slug).digest('hex');
+function lockPathFor(slug: string, lockRoot?: string, sourceId?: string): string {
+  const canonicalSlug = validateSlug(slug);
+  const coordinate = sourceId === undefined
+    ? canonicalSlug
+    : JSON.stringify([sourceId, canonicalSlug]);
+  const sha = createHash('sha256').update(coordinate).digest('hex');
   const dir = lockRoot ?? gbrainPath('page-locks');
   return join(dir, `${sha}.lock`);
 }
@@ -145,16 +152,17 @@ export async function acquirePageLock(
   slug: string,
   opts: AcquirePageLockOpts = {},
 ): Promise<PageLockHandle | null> {
-  const lockPath = lockPathFor(slug, opts.lockRoot);
+  const canonicalSlug = validateSlug(slug);
+  const lockPath = lockPathFor(canonicalSlug, opts.lockRoot, opts.sourceId);
   const deadline = Date.now() + (opts.timeoutMs ?? 0);
   const pollMs = opts.pollMs ?? 200;
 
-  let attempt = tryAcquireOnce(slug, lockPath);
+  let attempt = tryAcquireOnce(canonicalSlug, lockPath);
   if (attempt) return attempt;
 
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, pollMs));
-    attempt = tryAcquireOnce(slug, lockPath);
+    attempt = tryAcquireOnce(canonicalSlug, lockPath);
     if (attempt) return attempt;
   }
 

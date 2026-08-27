@@ -17,6 +17,7 @@ import { resetPgliteState } from '../helpers/reset-pglite.ts';
 import matter from 'gray-matter';
 import { runCapture, __testing } from '../../src/commands/capture.ts';
 import { configureGateway, resetGateway } from '../../src/core/ai/gateway.ts';
+import { withEnv } from '../helpers/with-env.ts';
 
 let engine: PGLiteEngine;
 let tmpRoot: string;
@@ -184,6 +185,23 @@ describe('capture — local install integration', () => {
     // File written to disk via write-through.
     const onDisk = path.join(brainDir, 'inbox/test-capture-1.md');
     expect(fs.existsSync(onDisk)).toBe(true);
+  });
+
+  test('local capture stamps process origin into DB and Markdown', async () => {
+    const origLog = console.log;
+    console.log = () => undefined;
+    try {
+      await withEnv({ GBRAIN_ORIGIN_PROFILE: 'profile-b' }, () =>
+        runCapture(engine, ['--slug', 'inbox/local-origin', '--quiet', 'origin-aware capture']),
+      );
+    } finally {
+      console.log = origLog;
+    }
+
+    const page = await engine.getPage('inbox/local-origin');
+    expect(page?.origin_profile).toBe('profile-b');
+    const onDisk = fs.readFileSync(path.join(brainDir, 'inbox/local-origin.md'), 'utf8');
+    expect(onDisk).toContain('\norigin_profile: profile-b\n');
   });
 
   test('default slug is inbox/YYYY-MM-DD-<hash8> when --slug not provided', async () => {

@@ -41,6 +41,7 @@ export async function insertFact(
     const entitySlug = input.entity_slug ?? null;
     const context = input.context ?? null;
     const sourceSession = input.source_session ?? null;
+    const originProfile = input.origin_profile ?? null;
     const embedding = input.embedding ?? null;
     const embeddedAt = embedding ? new Date() : null;
     const embedLit = embedding ? toPgVectorLiteral(embedding) : null;
@@ -67,12 +68,12 @@ export async function insertFact(
             source_id, entity_slug, fact, kind, visibility, notability, context,
             valid_from, valid_until, source, source_session, confidence,
             embedding, embedded_at,
-            claim_metric, claim_value, claim_unit, claim_period
+            claim_metric, claim_value, claim_unit, claim_period, origin_profile
           ) VALUES (
             ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
             ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${confidence},
             ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
-            ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}
+            ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}, ${originProfile}
           ) RETURNING id
         `;
         const id = Number(ins[0].id);
@@ -94,12 +95,12 @@ export async function insertFact(
           source_id, entity_slug, fact, kind, visibility, notability, context,
           valid_from, valid_until, source, source_session, confidence,
           embedding, embedded_at,
-          claim_metric, claim_value, claim_unit, claim_period
+          claim_metric, claim_value, claim_unit, claim_period, origin_profile
         ) VALUES (
           ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
           ${validFrom}, ${validUntil}, ${input.source}, ${sourceSession}, ${confidence},
           ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
-          ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}
+          ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod}, ${originProfile}
         ) RETURNING id
       `;
       return Number(ins[0].id);
@@ -191,6 +192,7 @@ export async function insertFacts(
         const entitySlug = input.entity_slug ?? null;
         const context = input.context ?? null;
         const sourceSession = input.source_session ?? null;
+        const originProfile = input.origin_profile ?? null;
         const embedding = input.embedding ?? null;
         const embeddedAt = embedding ? new Date() : null;
         const embedLit = embedding ? toPgVectorLiteral(embedding) : null;
@@ -209,14 +211,14 @@ export async function insertFacts(
             embedding, embedded_at,
             row_num, source_markdown_slug,
             claim_metric, claim_value, claim_unit, claim_period,
-            event_type
+            event_type, origin_profile
           ) VALUES (
             ${ctx.source_id}, ${entitySlug}, ${input.fact}, ${kind}, ${visibility}, ${notability}, ${context},
             ${validFrom}, ${validUntil}, ${expiredAt}, ${input.source}, ${sourceSession}, ${confidence},
             ${embedLit === null ? null : tx.unsafe(`'${embedLit}'${castSuffix}`)}, ${embeddedAt},
             ${input.row_num}, ${input.source_markdown_slug},
             ${claimMetric}, ${claimValue}, ${claimUnit}, ${claimPeriod},
-            ${eventType}
+            ${eventType}, ${originProfile}
           )
           ON CONFLICT (source_id, source_markdown_slug, row_num)
           WHERE row_num IS NOT NULL
@@ -591,6 +593,7 @@ interface FactRowSqlShape {
   consolidated_into: number | bigint | null;
   source: string;
   source_session: string | null;
+  origin_profile: string | null;
   confidence: number | string;
   embedding: string | number[] | Float32Array | null;
   embedded_at: Date | null;
@@ -630,6 +633,7 @@ function rowToFactPg(row: FactRowSqlShape): FactRow {
     consolidated_into: row.consolidated_into == null ? null : Number(row.consolidated_into),
     source: row.source,
     source_session: row.source_session,
+    origin_profile: row.origin_profile ?? null,
     confidence: typeof row.confidence === 'string' ? parseFloat(row.confidence) : row.confidence,
     embedding,
     embedded_at: row.embedded_at,

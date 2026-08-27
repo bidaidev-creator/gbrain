@@ -2,6 +2,30 @@
 
 All notable changes to GBrain will be documented in this file.
 
+## [0.46.32.1] - 2026-08-27
+
+**Controlled private-fork release based on exact upstream v0.46.32.0.**
+
+### Fixed
+- Added idempotent migration v143 to reconcile the divergent migration-v125
+  histories: it restores immutable `origin_profile` provenance postconditions
+  and enforces per-claim `take_proposals` idempotency with `md5(claim_text)`.
+- Ported profile-origin propagation across local, HTTP/OAuth, page, fact, and
+  Minion write paths while preserving historical unknown origins.
+- Ported revision-bound fact fencing, canonical reconciliation locking,
+  frozen-pilot handling, first-fence atomic replacement, live queue isolation,
+  and bounded extraction latency to the v0.46 architecture.
+- Preserved source-aware page locks and sealed root-level MCP write-through
+  under `mcp/pages`.
+- Composed the local embedding item cap with v0.46 provider
+  `max_batch_items` recipes instead of replacing upstream batching.
+
+### Upgrade safety
+- This release must be deployed from the reviewed fork build; stock
+  `gbrain upgrade` does not reconcile the private branch history.
+- Migration v143 is postcondition-oriented and safe for both the existing
+  private schema-v125 lineage and normally upgraded upstream databases.
+
 ## [0.46.32.0] - 2026-08-26
 
 **The community train: 54 contributor PRs absorbed.** Wave K triaged all 141

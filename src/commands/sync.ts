@@ -3720,6 +3720,7 @@ async function performSyncInner(engine: BrainEngine, opts: SyncOpts): Promise<Sy
             engine,
             sourceId: factsSourceId,
             sessionId: `sync:${slug}`,
+            originProfile: page.origin_profile ?? undefined,
             source: 'sync:import',
             mode: 'queue',
             notabilityFilter: 'high-only',

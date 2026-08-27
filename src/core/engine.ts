@@ -516,6 +516,7 @@ export interface FactRow {
   consolidated_into: number | null;
   source: string;
   source_session: string | null;
+  origin_profile: string | null;
   confidence: number;
   embedding: Float32Array | null;
   embedded_at: Date | null;
@@ -543,6 +544,8 @@ export interface NewFact {
   expired_at?: Date | null;
   source: string;                       // 'mcp:put_page' | 'mcp:extract_facts' | 'cli:think' | etc
   source_session?: string | null;
+  /** Immutable profile that supplied this fact; null means historically unknown. */
+  origin_profile?: string | null;
   confidence?: number;                  // [0,1], default 1.0
   notability?: 'high' | 'medium' | 'low'; // salience filter for extraction gate
   embedding?: Float32Array | null;     // pre-computed; if null, insertFact computes via gateway

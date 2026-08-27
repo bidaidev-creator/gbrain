@@ -10,17 +10,17 @@
  *     precise absorb codes
  *   - the pre-enqueue gate consults the RESOLVED extraction model (a servable
  *     DB-plane override must never be skipped — the CX1 false-skip class)
- *   - durable facts-absorb jobs carry the slow-retry policy (max_attempts 5,
- *     60s backoff) and the handler retry-decision converts execution-time
+ *   - durable facts-absorb-v2 jobs carry the revision-bound retry policy
+ *     (three attempts, ten-minute timeout) and the handler retry-decision converts execution-time
  *     unavailability into a throw, never a silent consume
  *   - extract_facts returns reason-specific envelopes; the keyless one pins
  *     visibility: "private" (remember defaults to world)
  *   - put_page NEVER fails because its facts backstop threw (E1 invariant)
  */
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 import {
@@ -71,6 +71,13 @@ async function absorbRows(): Promise<Array<{ summary: string }>> {
   );
 }
 
+async function stageCanonicalSource(slug: string, body: string): Promise<void> {
+  await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [tmpHome]);
+  const filePath = join(tmpHome, `${slug}.md`);
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, body);
+}
+
 beforeAll(async () => {
   engine = new PGLiteEngine();
   await engine.connect({});
@@ -89,7 +96,7 @@ beforeEach(async () => {
   _resetExtractWrapperWarningsForTests();
   _resetFactsAbsorbDisconnectedFlagForTests();
   await engine.executeRaw(`DELETE FROM ingest_log WHERE source_type = 'facts:absorb'`).catch(() => {});
-  await engine.executeRaw(`DELETE FROM minion_jobs WHERE name = 'facts-absorb'`).catch(() => {});
+  await engine.executeRaw(`DELETE FROM minion_jobs WHERE name = 'facts-absorb-v2'`).catch(() => {});
   await engine.unsetConfig('facts.extraction_model').catch(() => {});
   stderrCapture = '';
   process.stderr.write = ((chunk: string | Uint8Array) => {
@@ -108,7 +115,13 @@ const restoreEnv = () => {
     else process.env[k] = saved[k];
   }
 };
-afterEach(restoreEnv);
+afterEach(async () => {
+  try {
+    await engine.executeRaw(`UPDATE sources SET local_path = NULL WHERE id = 'default'`);
+  } finally {
+    restoreEnv();
+  }
+});
 
 afterAll(async () => {
   __setChatTransportForTests(null);
@@ -168,6 +181,7 @@ describe('keyless vs keyed chat_unavailable', () => {
     process.env.OPENAI_API_KEY = 'sk-test';
     await engine.setConfig('facts.extraction_model', 'openai:gpt-4o-mini');
     configureGateway({ env: { OPENAI_API_KEY: 'sk-test' } });
+    await stageCanonicalSource('outcome-servable-override', ELIGIBLE_BODY);
     markShortLivedCliProcess();
     const r = await runFactsBackstop(
       { slug: 'outcome-servable-override', type: 'note', compiled_truth: ELIGIBLE_BODY, frontmatter: {} },
@@ -176,13 +190,13 @@ describe('keyless vs keyed chat_unavailable', () => {
     expect(r.mode).toBe('queue');
     expect((r as { enqueued: boolean }).enqueued).toBe(true);
     expect((r as { skipped?: string }).skipped).toBeUndefined();
-    const jobs = await engine.executeRaw<{ max_attempts: number; backoff_delay: number }>(
-      `SELECT max_attempts, backoff_delay FROM minion_jobs WHERE name = 'facts-absorb'`,
+    const jobs = await engine.executeRaw<{ max_attempts: number; timeout_ms: number; queue: string }>(
+      `SELECT max_attempts, timeout_ms, queue FROM minion_jobs WHERE name = 'facts-absorb-v2'`,
     );
     expect(jobs).toHaveLength(1);
-    // Slow-retry policy (R2-5): config drift is fixed on human timescales.
-    expect(Number(jobs[0].max_attempts)).toBe(5);
-    expect(Number(jobs[0].backoff_delay)).toBe(60_000);
+    expect(Number(jobs[0].max_attempts)).toBe(3);
+    expect(Number(jobs[0].timeout_ms)).toBe(600_000);
+    expect(jobs[0].queue).toBe('facts-provenance-v2-live');
   });
 });
 
@@ -330,6 +344,7 @@ describe('coverage-gap additions (ship review)', () => {
 
   test('CRITICAL placement rule: keyless SUBMITTER still enqueues the durable job (worker may be keyed)', async () => {
     configureGateway({ env: {} }); // keyless in the submitting process
+    await stageCanonicalSource('outcome-keyless-submit', ELIGIBLE_BODY);
     markShortLivedCliProcess();    // durable-submit lane
     const r = await runFactsBackstop(
       { slug: 'outcome-keyless-submit', type: 'note', compiled_truth: ELIGIBLE_BODY, frontmatter: {} },
@@ -338,7 +353,7 @@ describe('coverage-gap additions (ship review)', () => {
     expect(r.mode).toBe('queue');
     expect((r as { enqueued: boolean }).enqueued).toBe(true); // NOT gated at submit time
     const jobs = await engine.executeRaw<{ name: string }>(
-      `SELECT name FROM minion_jobs WHERE name = 'facts-absorb'`,
+      `SELECT name FROM minion_jobs WHERE name = 'facts-absorb-v2'`,
     );
     expect(jobs).toHaveLength(1);
   });

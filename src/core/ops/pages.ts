@@ -436,6 +436,7 @@ const put_page: Operation = {
     }
     const result = await importFromContent(ctx.engine, slug, p.content as string, {
       noEmbed,
+      originProfile: ctx.originProfile,
       // v0.42 (#1699): untrusted callers can't smuggle gate-owned frontmatter
       // markers (quarantine/content_flag/embed_skip). Fail-closed — anything
       // not strictly local is remote (matches CV6 / v0.26.9 F7b posture).
@@ -458,6 +459,12 @@ const put_page: Operation = {
       // can't see — the parsed body is blank even though content isn't).
       ...(p.allow_empty === true ? { allowEmptyOverwrite: true } : {}),
     });
+
+    // The importer may deduplicate to a different slug. Re-read the resolved
+    // row so receipts and downstream provenance use the canonical page.
+    const savedPage = result.status === 'error'
+      ? null
+      : await ctx.engine.getPage(result.slug, { sourceId: ctx.sourceId ?? 'default' });
 
     // The dedup pre-check in importFromContent can resolve the write to a
     // DIFFERENT page than the one requested (same content_hash, or the same
@@ -544,6 +551,7 @@ const put_page: Operation = {
           ingested_via: provenanceVia,
           ingested_at: new Date().toISOString(),
           source_kind: provenanceVia,
+          ...(savedPage?.origin_profile ? { origin_profile: savedPage.origin_profile } : {}),
         },
         logger: ctx.logger,
       });
@@ -716,6 +724,7 @@ const put_page: Operation = {
           engine: ctx.engine,
           sourceId: ctx.sourceId ?? 'default',
           sessionId: (ctx as { source_session?: string }).source_session ?? null,
+          originProfile: savedPage?.origin_profile ?? undefined,
           source: 'mcp:put_page',
           mode: 'queue',
         },
@@ -820,6 +829,7 @@ const put_page: Operation = {
       ...(factsQueued ? { facts_backstop: factsQueued } : {}),
       ...(chronicleQueued ? { chronicle_backstop: chronicleQueued } : {}),
       ...(writeThrough ? { write_through: writeThrough } : {}),
+      origin_profile: savedPage?.origin_profile ?? null,
     };
   },
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },

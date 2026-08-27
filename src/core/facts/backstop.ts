@@ -47,6 +47,8 @@ export interface FactsBackstopCtx {
   sourceId: string;
   /** source_session for provenance; null if absent. */
   sessionId: string | null;
+  /** Trusted first-writer profile, persisted outside mutable job JSON. */
+  originProfile?: string;
   /**
    * Provenance source string written into facts.source. Stable values:
    *   - 'sync:import'        — git sync post-import hook
@@ -83,6 +85,10 @@ export interface FactsBackstopCtx {
    * context_pack / delta projections surface the provenance.
    */
   sourceSlug?: string;
+  /** Immutable canonical Markdown revision expected at commit. */
+  sourceFileSha256?: string;
+  /** Exact bounded pilot override; never changes persisted configuration. */
+  overrideDisabled?: boolean;
 }
 
 /** Discriminated return shape based on FactsBackstopCtx.mode. */
@@ -91,7 +97,7 @@ export type FactsBackstopResult =
       mode: 'queue';
       enqueued: boolean;
       queueDepth: number;
-      skipped?: 'extraction_disabled' | 'extraction_unavailable' | 'queue_overflow' | 'queue_shutdown' | `eligibility_failed:${string}`;
+      skipped?: 'extraction_disabled' | 'extraction_unavailable' | 'source_file_missing' | 'stale_source_file_revision' | 'stale_at_commit' | 'queue_overflow' | 'queue_shutdown' | `eligibility_failed:${string}`;
     }
   | {
       mode: 'inline';
@@ -99,7 +105,7 @@ export type FactsBackstopResult =
       duplicate: number;
       superseded: number;
       fact_ids: number[];
-      skipped?: 'extraction_disabled' | 'extraction_unavailable' | `eligibility_failed:${string}`;
+      skipped?: 'extraction_disabled' | 'extraction_unavailable' | 'source_file_missing' | 'stale_source_file_revision' | 'stale_at_commit' | `eligibility_failed:${string}`;
       /** Set when the LLM extraction step failed non-transport-fatally (see runPipelineWithBody). */
       skipped_reason?: import('./extract.ts').ExtractFailureReason;
     };
@@ -110,6 +116,16 @@ interface ParsedPageInput {
   compiled_truth: string;
   frontmatter: Record<string, unknown>;
 }
+
+type PipelineResult = {
+  inserted: number;
+  duplicate: number;
+  superseded: number;
+  fact_ids: number[];
+  entity_slugs: string[];
+  skipped_reason?: import('./extract.ts').ExtractFailureReason;
+  skipped?: 'source_file_missing' | 'stale_source_file_revision' | 'stale_at_commit';
+};
 
 /**
  * Cosine similarity threshold for the dedup fast-path. Matches the existing
@@ -239,7 +255,7 @@ export async function runFactsBackstop(
 
   // --- Eligibility + kill-switch gates (run before any LLM cost) ---
   const { isFactsExtractionEnabled } = await import('./extract.ts');
-  const enabled = await isFactsExtractionEnabled(ctx.engine);
+  const enabled = ctx.overrideDisabled === true || await isFactsExtractionEnabled(ctx.engine);
   if (!enabled) {
     return mode === 'queue'
       ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'extraction_disabled' }
@@ -252,6 +268,27 @@ export async function runFactsBackstop(
     return mode === 'queue'
       ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped }
       : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped };
+  }
+
+  // Durable page-triggered extraction is revision-bound. Validate the exact
+  // canonical Markdown bytes before any model call. A second check runs under
+  // the page lock immediately before mutation.
+  if (ctx.sourceFileSha256) {
+    const { createHash } = await import('node:crypto');
+    const { existsSync, readFileSync } = await import('node:fs');
+    const { resolvePageWriteTarget } = await import('../write-through.ts');
+    const target = await resolvePageWriteTarget(ctx.engine, parsedPage.slug, ctx.sourceId);
+    if (!target.ok || !existsSync(target.filePath)) {
+      return mode === 'queue'
+        ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'source_file_missing' }
+        : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'source_file_missing' };
+    }
+    const actual = createHash('sha256').update(readFileSync(target.filePath)).digest('hex');
+    if (actual !== ctx.sourceFileSha256) {
+      return mode === 'queue'
+        ? { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'stale_source_file_revision' }
+        : { mode: 'inline', inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], skipped: 'stale_source_file_revision' };
+    }
   }
 
   // --- Extraction availability gate (engine-aware, EXECUTION-process only) ---
@@ -297,17 +334,25 @@ export async function runFactsBackstop(
       try {
         const { MinionQueue } = await import('../minions/queue.ts');
         const { createHash } = await import('node:crypto');
-        const contentHash = createHash('sha256')
+        const { existsSync, readFileSync } = await import('node:fs');
+        const { resolvePageWriteTarget } = await import('../write-through.ts');
+        const target = await resolvePageWriteTarget(ctx.engine, parsedPage.slug, ctx.sourceId);
+        if (!target.ok || !existsSync(target.filePath)) {
+          return { mode: 'queue', enqueued: false, queueDepth: 0, skipped: 'source_file_missing' };
+        }
+        const canonicalFileSha256 = createHash('sha256')
+          .update(readFileSync(target.filePath))
+          .digest('hex');
+        const compiledTruthSha256 = createHash('sha256')
           .update(parsedPage.compiled_truth)
-          .digest('hex')
-          .slice(0, 16);
+          .digest('hex');
         const minions = new MinionQueue(ctx.engine);
         // [ENG-8] Caller-unset visibility resolves the brain default HERE
         // (not in the long-lived worker) so the durable payload carries the
         // visibility that was in force at write time.
         const { resolveDefaultVisibility } = await import('./visibility.ts');
         await minions.add(
-          'facts-absorb',
+          'facts-absorb-v2',
           {
             slug: parsedPage.slug,
             sourceId: ctx.sourceId,
@@ -315,22 +360,22 @@ export async function runFactsBackstop(
             sessionId: ctx.sessionId,
             notabilityFilter: ctx.notabilityFilter ?? 'all',
             visibility: ctx.visibility ?? (await resolveDefaultVisibility(ctx.engine)),
+            compiledTruthSha256,
+            canonicalFileSha256,
+            provenanceVersion: 2,
             ...(ctx.model ? { model: ctx.model } : {}),
           },
           {
-            queue: 'default',
+            queue: 'facts-provenance-v2-live',
             // Content-hash key: re-submits after edits, dedups rapid
             // identical writes (idempotent ON CONFLICT returns existing row).
-            idempotency_key: `facts-absorb:${ctx.sourceId}:${parsedPage.slug}:${contentHash}`,
-            // 5 attempts at a 60s exponential base (not the 3×1s default):
-            // execution-time chat_unavailable is config drift the operator
-            // fixes on a human timescale — 3 attempts in ~seconds would
-            // exhaust before any fix lands. On exhaustion the job parks as a
-            // VISIBLE failure (`gbrain jobs list --status failed`,
-            // re-runnable), never a silent consume.
-            max_attempts: 5,
-            backoff_delay: 60_000,
-            timeout_ms: 180_000,
+            idempotency_key: `facts-absorb:v2:${ctx.sourceId}:${ctx.originProfile ? `origin:known:${ctx.originProfile}` : 'origin:none'}:${parsedPage.slug}:${compiledTruthSha256}:${canonicalFileSha256}`,
+            // Bound each extraction attempt to ten minutes and retain the
+            // normal three-attempt queue budget. Exhaustion remains a visible,
+            // re-runnable failure rather than a silent consume.
+            origin_profile: ctx.originProfile,
+            max_attempts: 3,
+            timeout_ms: 600_000,
           },
         );
         return { mode: 'queue', enqueued: true, queueDepth: 0 };
@@ -416,11 +461,7 @@ export async function runFactsBackstop(
 export async function runFactsPipeline(
   turnText: string,
   ctx: FactsBackstopCtx,
-): Promise<{
-  inserted: number;
-  duplicate: number;
-  superseded: number;
-  fact_ids: number[];
+): Promise<PipelineResult> {
   /**
    * Cathedral 5 (additive): DISTINCT resolved entity slugs of facts that were
    * INSERTED via the fence-write path this run — i.e. slugs whose entity page
@@ -430,14 +471,14 @@ export async function runFactsPipeline(
    * from this list is truthful by construction (link candidates only; the
    * harvest re-verifies each via source-scoped getPage before banking).
    */
-  entity_slugs: string[];
+  /* entity_slugs is included in PipelineResult. */
   /** Set when the LLM extraction step failed non-transport-fatally (see runPipelineWithBody). */
-  skipped_reason?: import('./extract.ts').ExtractFailureReason;
-}> {
+  /* skipped_reason is included in PipelineResult. */
   return runPipelineWithBody({
     turnText,
     isDreamGenerated: false,
     ref: ctx.sessionId ?? 'inline',
+    sourceMarkdownSlug: undefined,
   }, ctx, ctx.abortSignal);
 }
 
@@ -454,12 +495,14 @@ async function runPipeline(
   parsedPage: ParsedPageInput,
   ctx: FactsBackstopCtx,
   abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; skipped_reason?: import('./extract.ts').ExtractFailureReason }> {
+): Promise<PipelineResult> {
   return runPipelineWithBody(
     {
       turnText: parsedPage.compiled_truth,
       isDreamGenerated: false,  // eligibility check already rejected dream pages
       ref: parsedPage.slug,
+      sourceMarkdownSlug: ctx.sourceFileSha256 ? parsedPage.slug : undefined,
+      expectedFileSha256: ctx.sourceFileSha256,
     },
     ctx,
     abortSignal,
@@ -493,10 +536,10 @@ async function runPipeline(
  * fallback regardless of local_path.
  */
 async function runPipelineWithBody(
-  input: { turnText: string; isDreamGenerated: boolean; ref?: string },
+  input: { turnText: string; isDreamGenerated: boolean; ref?: string; sourceMarkdownSlug?: string; expectedFileSha256?: string },
   ctx: FactsBackstopCtx,
   abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; skipped_reason?: import('./extract.ts').ExtractFailureReason }> {
+): Promise<PipelineResult> {
   // #4210: outside a withBudgetTracker scope (extract_facts op, sweep,
   // put_page backstop, checkpoint harvest, file/code import) the gateway's
   // chat/embed calls were budget no-ops — real spend, zero audit rows.
@@ -516,10 +559,10 @@ async function runPipelineWithBody(
 
 /** The actual pipeline body — always runs inside a BudgetTracker scope (#4210). */
 async function runPipelineBodyInner(
-  input: { turnText: string; isDreamGenerated: boolean; ref?: string },
+  input: { turnText: string; isDreamGenerated: boolean; ref?: string; sourceMarkdownSlug?: string; expectedFileSha256?: string },
   ctx: FactsBackstopCtx,
   abortSignal?: AbortSignal,
-): Promise<{ inserted: number; duplicate: number; superseded: number; fact_ids: number[]; entity_slugs: string[]; skipped_reason?: import('./extract.ts').ExtractFailureReason }> {
+): Promise<PipelineResult> {
   const { extractFactsFromTurnWithOutcome, FactsExtractionError } = await import('./extract.ts');
   const { resolveEntitySlug } = await import('../entities/resolve.ts');
   const { cosineSimilarity } = await import('./classify.ts');
@@ -595,9 +638,9 @@ async function runPipelineBodyInner(
     // D4: notability filter applied post-extraction, pre-insert.
     if (filter === 'high-only' && f.notability !== 'high') continue;
 
-    const resolvedSlug = f.entity_slug
+    const resolvedSlug = input.sourceMarkdownSlug ?? (f.entity_slug
       ? await resolveEntitySlug(ctx.engine, ctx.sourceId, f.entity_slug)
-      : null;
+      : null);
 
     // Dedup against DB candidates (correct per Codex Q7: fence rows
     // have no embeddings; FS lock + sync invariant means DB == fence
@@ -692,6 +735,7 @@ async function runPipelineBodyInner(
       notability: f.notability,
       source: f.source,
       source_session: f.source_session ?? null,
+      origin_profile: ctx.originProfile ?? null,
       confidence: f.confidence,
       embedding: f.embedding ?? null,
       // #4206: caller event-time fallback + provenance context.
@@ -732,15 +776,25 @@ async function runPipelineBodyInner(
       validFrom: f.valid_from ?? ctx.validFrom ?? new Date(),
       embedding: f.embedding ?? null,
       sessionId: f.source_session ?? null,
+      originProfile: ctx.originProfile,
     }));
 
     const result = await writeFactsToFence(
       ctx.engine,
-      { sourceId: ctx.sourceId, localPath, slug },
+      {
+        sourceId: ctx.sourceId,
+        localPath,
+        slug,
+        requireExisting: input.sourceMarkdownSlug !== undefined,
+        expectedFileSha256: input.expectedFileSha256,
+      },
       inputFacts,
     );
 
-    if (result.fenceWriteFailed) {
+    if (result.staleAtCommit) {
+      return { inserted: 0, duplicate: 0, superseded: 0, fact_ids: [], entity_slugs: [], skipped: 'stale_at_commit' };
+    }
+    if (result.fenceWriteFailed || result.sourceMissing) {
       // Fence parse-validate rejected the .tmp; .tmp stays as
       // quarantine. The JSONL log is the operator surface. Treat
       // every fact in this entity group as not-inserted (no fact_id
@@ -765,6 +819,7 @@ async function runPipelineBodyInner(
           notability: f.notability,
           source: f.source,
           source_session: f.source_session ?? null,
+          origin_profile: ctx.originProfile ?? null,
           confidence: f.confidence,
           embedding: f.embedding ?? null,
           // #4206: caller event-time fallback + provenance context.
@@ -797,6 +852,7 @@ async function runPipelineBodyInner(
           notability: f.notability,
           source: f.source,
           source_session: f.source_session ?? null,
+          origin_profile: ctx.originProfile ?? null,
           confidence: f.confidence,
           embedding: f.embedding ?? null,
           // #4206: caller event-time fallback + provenance context.

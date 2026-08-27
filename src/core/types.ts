@@ -142,6 +142,8 @@ export interface Page {
    * Test fixtures building synthetic Page rows must include this field.
    */
   source_id: string;
+  /** Immutable first-writer profile identity. NULL means historically unknown. */
+  origin_profile?: string | null;
 
   // v0.39.3.0 provenance read-path (WARN-8 + CV5). Migration v81 columns
   // surfaced through getPage / list_pages so `gbrain call get_page | jq
@@ -292,6 +294,8 @@ export interface PageInput {
    * NULL on historical rows that pre-date v0.38.
    */
   ingested_at?: Date | null;
+  /** Trusted first-writer profile identity. Existing rows never acquire or change it. */
+  origin_profile?: string | null;
 }
 
 export interface PageFilters {
@@ -808,6 +812,8 @@ export interface SearchResult {
    * 'default' for pre-v0.17 rows that lacked the column.
    */
   source_id?: string;
+  /** Immutable profile origin of the matching page; NULL means unknown. */
+  origin_profile?: string | null;
   /**
    * v0.34 — page-level effective_date (and its source) carried through from
    * the pages join. Format: YYYY-MM-DD (ISO date-only). Consumers (currently

@@ -68,6 +68,24 @@ function walkFiles(dir: string): string[] {
 }
 
 describe('writePageThrough', () => {
+  test('files a root-level MCP page under mcp/pages while preserving its DB slug', async () => {
+    await engine.setConfig('sync.repo_path', brainDir);
+    const slug = 'acme-example-work-rules';
+    await importFromContent(engine, slug, `---\ntitle: Work rules\ntype: concept\n---\n\n# Body\n`, {
+      noEmbed: true,
+      sourceId: 'default',
+      sourcePath: `${slug}.md`,
+      source_kind: 'mcp:put_page',
+      ingested_via: 'mcp:put_page',
+    });
+
+    const res = await writePageThrough(engine, slug, { sourceId: 'default' });
+    const expectedPath = path.join(brainDir, 'mcp/pages', `${slug}.md`);
+    expect(res).toMatchObject({ written: true, path: expectedPath });
+    expect(fs.existsSync(path.join(brainDir, `${slug}.md`))).toBe(false);
+    expect(fs.readFileSync(expectedPath, 'utf8')).toMatch(new RegExp(`^slug: ${slug}$`, 'm'));
+  });
+
   test('writes the file rendered from the saved row; no .tmp leftover', async () => {
     await engine.setConfig('sync.repo_path', brainDir);
     const slug = 'wiki/ideas/2026-01-01-lsd-foo-abc123';

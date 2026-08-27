@@ -854,6 +854,9 @@ const COLUMN_EXEMPTIONS = new Set<string>([
   'facts.notability',
   'facts.row_num',
   'facts.source_markdown_slug',
+  // v143: facts is migration-created and absent from the schema blobs;
+  // origin_profile and its partial index land together in the migration.
+  'facts.origin_profile',
   'pages.chunker_version',
   'pages.source_path',
   'content_chunks.edges_backfilled_at',

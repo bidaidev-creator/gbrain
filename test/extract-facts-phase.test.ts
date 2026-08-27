@@ -10,10 +10,14 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { runExtractFacts } from '../src/core/cycle/extract-facts.ts';
 import { parseFactsFence } from '../src/core/facts-fence.ts';
 import { importFromContent } from '../src/core/import-file.ts';
+import { writeFactsToFence } from '../src/core/facts/fence-write.ts';
 
 let engine: PGLiteEngine;
 
@@ -52,6 +56,79 @@ async function putPage(slug: string, body: string): Promise<void> {
     timeline: '',
   });
 }
+
+describe('runExtractFacts — canonical writer serialization', () => {
+  test('waits for the page writer and reconciles from its committed file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-extract-race-'));
+    const slug = 'people/race';
+    const oldBody = FACT_FENCE('| 1 | Existing fact | fact | 1.0 | world | medium | 2026-01-01 |  | seed |  |');
+    mkdirSync(join(root, 'people'), { recursive: true });
+    writeFileSync(join(root, `${slug}.md`), oldBody);
+    await putPage(slug, oldBody);
+    await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+    await runExtractFacts(engine, { slugs: [slug] });
+
+    const original = engine.insertFacts.bind(engine);
+    let release!: () => void;
+    const mayFinish = new Promise<void>(resolve => { release = resolve; });
+    let stamped!: () => void;
+    const stampedDb = new Promise<void>(resolve => { stamped = resolve; });
+    engine.insertFacts = async (...args) => {
+      const result = await original(...args);
+      if (args[0].some(row => row.fact === 'New canonical fact')) {
+        stamped();
+        await mayFinish;
+      }
+      return result;
+    };
+
+    try {
+      const writer = writeFactsToFence(engine, {
+        sourceId: 'default', localPath: root, slug, requireExisting: true,
+      }, [{
+        fact: 'New canonical fact', kind: 'fact', notability: 'high', source: 'mcp:put_page',
+        visibility: 'private', confidence: 1, validFrom: new Date('2026-07-28T00:00:00Z'),
+        embedding: null, sessionId: null,
+      }]);
+      await stampedDb;
+      let finished = false;
+      const reconcile = runExtractFacts(engine, { slugs: [slug] }).then(r => { finished = true; return r; });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(finished).toBe(false);
+      release();
+      await writer;
+      await reconcile;
+      const rows = await engine.executeRaw<{ fact: string }>(
+        `SELECT fact FROM facts WHERE source_markdown_slug = $1 ORDER BY row_num`, [slug],
+      );
+      expect(rows.map(row => row.fact)).toEqual(['Existing fact', 'New canonical fact']);
+    } finally {
+      release();
+      engine.insertFacts = original;
+      await engine.executeRaw(`UPDATE sources SET local_path = '/tmp/gbrain-extract-facts-phase-test' WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('missing canonical file fails closed without deleting indexed facts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gbrain-extract-missing-'));
+    const slug = 'people/missing-canonical';
+    await putPage(slug, FACT_FENCE('| 1 | Preserve this fact | fact | 1.0 | world | medium | 2026-01-01 |  | seed |  |'));
+    await runExtractFacts(engine, { slugs: [slug] });
+    await engine.executeRaw(`UPDATE sources SET local_path = $1 WHERE id = 'default'`, [root]);
+    try {
+      const result = await runExtractFacts(engine, { slugs: [slug] });
+      expect(result.warnings.some(w => w.includes('canonical facts source missing'))).toBe(true);
+      const rows = await engine.executeRaw<{ fact: string }>(
+        `SELECT fact FROM facts WHERE source_markdown_slug = $1`, [slug],
+      );
+      expect(rows.map(row => row.fact)).toEqual(['Preserve this fact']);
+    } finally {
+      await engine.executeRaw(`UPDATE sources SET local_path = '/tmp/gbrain-extract-facts-phase-test' WHERE id = 'default'`);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 // #3625: writes compiled_truth and timeline as SEPARATE columns, mirroring
 // what splitBody() produces when a `## Facts` fence sits below the

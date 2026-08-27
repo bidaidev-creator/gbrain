@@ -302,6 +302,8 @@ export async function importFromContent(
   opts: {
     noEmbed?: boolean;
     sourceId?: string;
+    /** Trusted caller profile. Applied only when the target page is new. */
+    originProfile?: string;
     /**
      * v0.29.1: basename without extension for filename-date precedence on
      * `daily/`, `meetings/` slugs. importFromFile threads this from the
@@ -634,6 +636,16 @@ export async function importFromContent(
   // mirrors that default instead of matching the slug in ANY source (the
   // unscoped-check/scoped-write bug class).
   const existing = await engine.getPage(slug, { sourceId: sourceId ?? 'default' });
+  // Profile origin is first-writer provenance. Incoming frontmatter is never
+  // authoritative, and a historical NULL stays unknown on later edits.
+  const effectiveOriginProfile = existing === null
+    ? opts.originProfile
+    : existing.origin_profile ?? undefined;
+  if (effectiveOriginProfile) {
+    parsed.frontmatter.origin_profile = effectiveOriginProfile;
+  } else {
+    delete parsed.frontmatter.origin_profile;
+  }
 
   // #2044 / #4548: remote get_page/fetch intentionally strip non-'world'
   // facts rows before an untrusted caller ever sees them. A documented
@@ -971,6 +983,7 @@ export async function importFromContent(
       // code can resolve frontmatter-fallback slugs back to their files.
       chunker_version: MARKDOWN_CHUNKER_VERSION,
       source_path: opts.sourcePath ?? null,
+      origin_profile: effectiveOriginProfile ?? null,
       // v0.39.3.0 provenance write-through (WARN-8). Engine layer applies
       // COALESCE-preserve UPDATE so omitting these on a later put_page
       // doesn't erase the original ingestion's audit trail.

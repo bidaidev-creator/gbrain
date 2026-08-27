@@ -35,6 +35,7 @@ import {
   embed,
   splitByTokenBudget,
   capBatchItems,
+  resolveEmbedBatchItemCap,
   isTokenLimitError,
   __setEmbedTransportForTests,
   __getShrinkStateForTests,
@@ -180,6 +181,19 @@ describe('splitByTokenBudget (pure helper)', () => {
 });
 
 describe('capBatchItems (hard COUNT cap helper)', () => {
+  test('environment override composes by choosing the stricter positive cap', () => {
+    expect(resolveEmbedBatchItemCap(32, undefined, '7')).toBe(7);
+    expect(resolveEmbedBatchItemCap(32, undefined, '50')).toBe(32);
+    expect(resolveEmbedBatchItemCap(undefined, 16, '8')).toBe(8);
+  });
+
+  test('invalid or nonpositive environment values fall back without capping hosted providers', () => {
+    expect(resolveEmbedBatchItemCap(32, undefined, '0')).toBe(32);
+    expect(resolveEmbedBatchItemCap(undefined, 16, '-2')).toBe(16);
+    expect(resolveEmbedBatchItemCap(undefined, undefined, 'not-a-number')).toBeUndefined();
+    expect(resolveEmbedBatchItemCap(undefined, undefined, undefined)).toBeUndefined();
+  });
+
   test('batch at or under the cap is returned as a single batch (no copy of contents)', () => {
     const texts = ['a', 'b', 'c'];
     expect(capBatchItems(texts, 3)).toEqual([texts]);
@@ -322,6 +336,27 @@ describe('embed() recursion via stubbed transport', () => {
     // Stub fires once for the single-element batch; cannot halve further so
     // the recursion gives up at MIN_SUB_BATCH=1 and rethrows.
     expect(stub).toHaveBeenCalledTimes(1);
+  });
+
+  test('opt-in item cap pre-splits zembed requests before transport', async () => {
+    configureGateway({
+      embedding_model: 'zeroentropyai:zembed-1',
+      embedding_dimensions: 1280,
+      base_urls: { zeroentropyai: 'http://127.0.0.1:8788/v1' },
+      env: {
+        ZEROENTROPY_API_KEY: 'local-only',
+        GBRAIN_AI_EMBED_MAX_BATCH_ITEMS: '1',
+      },
+    });
+    const stub = mock(async ({ values }: { values: string[] }) => fakeEmbeddings(values, 1280));
+    __setEmbedTransportForTests(stub as any);
+
+    const result = await embed(['first', 'second']);
+
+    expect(result).toHaveLength(2);
+    expect(stub).toHaveBeenCalledTimes(2);
+    expect(stub.mock.calls.map(([arg]) => (arg as { values: string[] }).values))
+      .toEqual([['first'], ['second']]);
   });
 });
 

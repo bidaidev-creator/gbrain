@@ -350,7 +350,7 @@ describe('client credentials', () => {
 describe('verifyAccessToken', () => {
   test('valid token returns auth info', async () => {
     const { clientId, clientSecret } = await provider.registerClientManual(
-      'verify-test', ['client_credentials'], 'read write',
+      'verify-test', ['client_credentials'], 'read write', [], 'default', undefined, undefined, undefined, 'profile-b',
     );
     const tokens = await provider.exchangeClientCredentials(clientId, clientSecret!, 'read');
     const authInfo = await provider.verifyAccessToken(tokens.access_token);
@@ -358,6 +358,7 @@ describe('verifyAccessToken', () => {
     expect(authInfo.clientId).toBe(clientId);
     expect(authInfo.scopes).toContain('read');
     expect(authInfo.token).toBe(tokens.access_token);
+    expect((authInfo as CoreAuthInfo).originProfile).toBe('profile-b');
   });
 
   // v0.42.70.0: bound_slug_prefixes threads through token verification on

@@ -38,6 +38,7 @@ import { computeContentHash } from '../core/ingestion/types.ts';
 import { operations } from '../core/operations.ts';
 import type { OperationContext } from '../core/operations.ts';
 import { resolveSourceWithTier } from '../core/source-resolver.ts';
+import { resolveLocalOriginProfile } from '../core/origin-profile.ts';
 // Pure content helpers moved to core (shared with the capture MCP op — the
 // core module also breaks the capture.ts→operations.ts static import cycle).
 // Re-exported below so existing importers/tests keep their entry point.
@@ -419,6 +420,7 @@ export async function runCapture(engine: BrainEngine | null, args: string[]): Pr
     },
     dryRun: false,
     remote: false,
+    originProfile: resolveLocalOriginProfile(),
     // v0.39.3.0 CV15: thread the resolved source from the canonical 6-tier
     // chain (was `parsed.source ?? 'default'` pre-fix, which silently
     // ignored env / dotfile / local_path / brain_default tiers — divergent

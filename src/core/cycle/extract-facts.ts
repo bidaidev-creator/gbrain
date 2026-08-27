@@ -53,6 +53,7 @@
  * backlog through the sanctioned removal path instead of raw SQL.
  */
 
+import { existsSync, readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import { resolveSupersededByRow, type SupersedeTarget } from '../facts/supersede-resolve.ts';
 import { writeReceipt } from '../extract/receipt-writer.ts';
@@ -70,6 +71,8 @@ import {
 } from './phantom-redirect.ts';
 import { embed, isAvailable } from '../ai/gateway.ts';
 import { isAborted } from '../abort-check.ts';
+import { acquirePageLock } from '../page-lock.ts';
+import { isWriteThroughDisabled, resolvePageWriteTarget } from '../write-through.ts';
 
 interface ExistingPageFact {
   // v0.46 (#3014) — the row's own fact id. Read so the supersession-drift
@@ -442,6 +445,18 @@ export async function runExtractFacts(
     slugs = Array.from(slugSet);
   }
 
+  // A configured, mounted source has a canonical filesystem plane. Reconcile
+  // from that file under the same source-qualified lock as fence writers.
+  // Missing/unmounted paths retain the established DB-only/thin-client lane.
+  const sourceRows = await engine.executeRaw<{ local_path: string | null }>(
+    'SELECT local_path FROM sources WHERE id = $1 LIMIT 1',
+    [sourceId],
+  );
+  const configuredLocalPath = sourceRows[0]?.local_path ?? null;
+  const hasMountedCanonicalFiles = configuredLocalPath !== null
+    && existsSync(configuredLocalPath)
+    && !(await isWriteThroughDisabled(engine));
+
   // ── Reconcile each page ───────────────────────────────────────
   for (const slug of slugs) {
     // #1972: bail at the top of the per-page loop on abort. Each page is an
@@ -457,7 +472,22 @@ export async function runExtractFacts(
       continue;
     }
 
-    const body = page.compiled_truth ?? '';
+    let heldLock: Awaited<ReturnType<typeof acquirePageLock>> = null;
+    try {
+    let body = page.compiled_truth ?? '';
+    if (hasMountedCanonicalFiles) {
+      heldLock = await acquirePageLock(slug, { timeoutMs: 30_000, sourceId });
+      if (!heldLock) {
+        result.warnings.push(`${slug}: canonical facts page lock busy at reconcile`);
+        continue;
+      }
+      const target = await resolvePageWriteTarget(engine, slug, sourceId);
+      if (!target.ok || !existsSync(target.filePath)) {
+        result.warnings.push(`${slug}: canonical facts source missing at reconcile`);
+        continue;
+      }
+      body = readFileSync(target.filePath, 'utf-8');
+    }
     const parsed = parseFactsFence(body);
     if (parsed.warnings.length > 0) {
       result.warnings.push(
@@ -685,6 +715,9 @@ export async function runExtractFacts(
     // resolveSupersededByRow already prefixes each message with the slug +
     // row, so push verbatim — no `${slug}: ` re-prefix.
     for (const w of inserted.warnings) result.warnings.push(w);
+    } finally {
+      await heldLock?.release();
+    }
   }
 
   // v0.42 Wave B3: receipt + rollup. extract_facts is deterministic

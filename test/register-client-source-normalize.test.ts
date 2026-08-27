@@ -66,6 +66,14 @@ describe('register-client route wiring (structural)', () => {
     // parsed-args object.
     expect(src).toMatch(/registerScopedClient\(txSql,\s*name,\s*\{[\s\S]*?scopes:\s*scopeString,[\s\S]*?sourceId,[\s\S]*?federatedRead:\s*federatedReadIds,[\s\S]*?tokenEndpointAuthMethod:\s*validatedAuthMethod[\s\S]*?\}/);
   });
+
+  test('admin registration resolves and persists a stable origin profile', () => {
+    const { readFileSync } = require('fs');
+    const src = readFileSync(new URL('../src/commands/serve-http.ts', import.meta.url), 'utf-8');
+    expect(src).toContain('normalizeOriginProfile(originProfile)');
+    expect(src).toContain('resolveLocalOriginProfile()');
+    expect(src).toMatch(/tokenTtlSeconds:\s*undefined,[\s\S]*?originProfile:\s*normalizedOriginProfile/);
+  });
 });
 
 describe('normalizeFederatedReadInput', () => {

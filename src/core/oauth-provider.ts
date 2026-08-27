@@ -35,6 +35,7 @@ import {
   ALLOWED_SCOPES_LIST,
 } from './scope.ts';
 import type { AuthInfo as CoreAuthInfo } from './operations.ts';
+import { normalizeOriginProfile } from './origin-profile.ts';
 import { parseLegacyTokenScope, parseTakesHoldersAllowList, coerceLegacyPermissions, normalizeTokenScopes } from './legacy-token-scope.ts';
 
 /**
@@ -813,7 +814,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     try {
       oauthRows = await this.sql`
         SELECT t.client_id, t.scopes, t.expires_at, t.resource, c.client_name,
-               c.source_id, c.federated_read, c.bound_slug_prefixes,
+               c.source_id, c.federated_read, c.bound_slug_prefixes, c.origin_profile,
                c.surface, c.surface_set_by
         FROM oauth_tokens t
         LEFT JOIN oauth_clients c ON c.client_id = t.client_id
@@ -839,12 +840,27 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       // surface + surface_set_by ship in one migration and go missing
       // together, so BOTH names are probed).
       const missingOAuthColumn = (e: unknown): boolean =>
+        isUndefinedColumnError(e, 'origin_profile') ||
         isUndefinedColumnError(e, 'surface') ||
         isUndefinedColumnError(e, 'surface_set_by') ||
         isUndefinedColumnError(e, 'bound_slug_prefixes') ||
         isUndefinedColumnError(e, 'federated_read') ||
         isUndefinedColumnError(e, 'source_id');
       if (!missingOAuthColumn(err)) throw err;
+      try {
+        // A pre-v143 brain may have every upstream OAuth column but not the
+        // fork provenance column. Drop only origin_profile first so auth does
+        // not lose source, fence, or surface grants while awaiting migration.
+        oauthRows = await this.sql`
+          SELECT t.client_id, t.scopes, t.expires_at, t.resource, c.client_name,
+                 c.source_id, c.federated_read, c.bound_slug_prefixes,
+                 c.surface, c.surface_set_by
+          FROM oauth_tokens t
+          LEFT JOIN oauth_clients c ON c.client_id = t.client_id
+          WHERE t.token_hash = ${tokenHash} AND t.token_type = 'access'
+        `;
+      } catch (errOrigin) {
+        if (!missingOAuthColumn(errOrigin)) throw errOrigin;
       try {
         // v127 missing: drop the surface columns first, keep the fence
         // column (WP4 amendment 17 — the NEW top rung). Surface degrade is
@@ -890,6 +906,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
             `;
           }
         }
+      }
       }
     }
 
@@ -953,6 +970,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
         token,
         clientId: row.client_id as string,
         clientName: (row.client_name as string | null) ?? undefined,
+        originProfile: normalizeOriginProfile(row.origin_profile),
         scopes: (row.scopes as string[]) || [],
         expiresAt,
         resource: row.resource ? new URL(row.resource as string) : undefined,
@@ -1025,6 +1043,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
       `.catch(() => { /* fire-and-forget */ });
       const name = legacyRows[0].name as string;
       const permissions = coerceLegacyPermissions(legacyRows[0].permissions);
+      const originProfile = normalizeOriginProfile(permissions?.origin_profile);
       const { sourceId, allowedSources } = parseLegacyTokenScope(permissions?.source_id);
       // #2529: thread the stored takes-holders grant, mirroring the legacy
       // HTTP transport's validateToken (both decode via coerceLegacyPermissions
@@ -1042,6 +1061,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
         token,
         clientId: name,
         clientName: name,
+        originProfile,
         scopes: grantedScopes ?? ['read', 'write', 'admin'],
         expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 3600, // Legacy tokens never expire — set 1yr future
         // Legacy tokens without an explicit permissions.source_id grant keep
@@ -1206,6 +1226,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     federatedRead?: string[],
     tokenEndpointAuthMethod?: string,
     agentBindings?: AgentClientBindings,
+    originProfile?: string,
   ): Promise<{ clientId: string; clientSecret?: string }> {
     // v0.28: ALLOWED_SCOPES allowlist. Reject `--scopes "read flying-unicorn"`
     // at registration so meaningless scope strings can't pile up in the DB.
@@ -1231,6 +1252,7 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
     // boundary. Throws InvalidTokenEndpointAuthMethodError on bad input.
     // Default is `client_secret_post` (RFC 7591 §2).
     const authMethod = validateTokenEndpointAuthMethod(tokenEndpointAuthMethod);
+    const normalizedOriginProfile = normalizeOriginProfile(originProfile) ?? null;
 
     const clientId = generateToken('gbrain_cl_');
     // v0.41.3 (T2): atomic public-client INSERT. When the caller declares
@@ -1259,24 +1281,26 @@ export class GBrainOAuthProvider implements OAuthServerProvider {
                                       client_id_issued_at,
                                       source_id, federated_read,
                                       bound_tools, bound_source_id, bound_brain_id,
-                                      bound_slug_prefixes, bound_max_concurrent, budget_usd_per_day)
+                                      bound_slug_prefixes, bound_max_concurrent, budget_usd_per_day,
+                                      origin_profile)
           VALUES (${clientId}, ${secretHash}, ${name},
                   ${pgArray(redirectUris)}, ${pgArray(grantTypes)}, ${scopes}, ${authMethod}, ${now},
                   ${sourceId}, ${pgArray(federated)},
                   ${agentBindings.boundTools ? pgArray(agentBindings.boundTools) : null},
                   ${agentBindings.boundSourceId ?? null}, ${agentBindings.boundBrainId ?? null},
                   ${agentBindings.boundSlugPrefixes ? pgArray(agentBindings.boundSlugPrefixes) : null},
-                  ${agentBindings.boundMaxConcurrent ?? 1}, ${agentBindings.budgetUsdPerDay ?? null})
+                  ${agentBindings.boundMaxConcurrent ?? 1}, ${agentBindings.budgetUsdPerDay ?? null},
+                  ${normalizedOriginProfile})
         `;
       } else {
         await this.sql`
           INSERT INTO oauth_clients (client_id, client_secret_hash, client_name, redirect_uris,
                                       grant_types, scope, token_endpoint_auth_method,
                                       client_id_issued_at,
-                                      source_id, federated_read)
+                                      source_id, federated_read, origin_profile)
           VALUES (${clientId}, ${secretHash}, ${name},
                   ${pgArray(redirectUris)}, ${pgArray(grantTypes)}, ${scopes}, ${authMethod}, ${now},
-                  ${sourceId}, ${pgArray(federated)})
+                  ${sourceId}, ${pgArray(federated)}, ${normalizedOriginProfile})
         `;
       }
     } catch (err) {
